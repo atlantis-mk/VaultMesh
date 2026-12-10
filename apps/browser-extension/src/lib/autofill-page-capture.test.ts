@@ -624,4 +624,40 @@ describe("startAutofillPage save capture", () => {
     expect(sendMessage).toHaveBeenCalledWith({ kind: "vaultmesh.save-capture-decision", captureId: captureIds[0], decision: "ignore" });
     controller.dispose();
   });
+
+  it("shows an enabled save prompt with unlock hint when queued while locked and completes on save", async () => {
+    const { SaveCapturePrompt } = await import("./save-capture-prompt");
+    vi.useFakeTimers();
+    let resolveDecision: ((value: { status: "saved" | "unchanged" }) => void) | null = null;
+    const onDecision = vi.fn(() => new Promise<{ status: "saved" | "unchanged" }>((resolve) => {
+      resolveDecision = resolve;
+    }));
+    const prompt = new SaveCapturePrompt(document, onDecision);
+    const captureId = crypto.randomUUID();
+    prompt.show({
+      captureId,
+      hostname: "example.test",
+      labels: ["登录信息"],
+      update: false,
+      requiresUnlock: true,
+      expiresAt: Date.now() + 10_000,
+      actions: { login: "new" },
+    });
+
+    const host = document.querySelector<HTMLElement>("[data-vaultmesh-save-prompt]")!;
+    expect(prompt.visible).toBe(true);
+    expect(host.dataset.vaultmeshQueueFailure).toBeUndefined();
+
+    // Trigger save via prompt API and verify auto-close timer does not expire during unlock wait.
+    const choosing = prompt.choose("save");
+    await vi.advanceTimersByTimeAsync(15_000);
+    expect(onDecision).toHaveBeenCalledTimes(1);
+    expect(onDecision).toHaveBeenCalledWith(captureId, "save");
+
+    resolveDecision!({ status: "saved" });
+    await choosing;
+    await vi.advanceTimersByTimeAsync(1_600);
+    expect(prompt.visible).toBe(false);
+    prompt.destroy();
+  });
 });

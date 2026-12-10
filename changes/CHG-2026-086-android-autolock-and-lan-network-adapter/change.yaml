@@ -1,0 +1,43 @@
+schema: "2"
+id: "CHG-2026-086-android-autolock-and-lan-network-adapter"
+title: "Android 软件自动锁定与局域网跨平台接口适配器"
+type: "security"
+status: "Active"
+spec_revision: "0.1.53-active"
+target_release: null
+goal: "取代 BUG-2026-063-android-pause-lock 的 onPause 立即锁定，改为对标 1Password 的纯软件后台自动锁定；以 Factory+Adapter 隔离局域网接口过滤与修复多网卡/VPN 发现及设备协助通知"
+requirements:
+  - "REQ-ANDROID-001"
+  - "REQ-ANDROID-021"
+  - "REQ-ANDROID-022"
+  - "REQ-ANDROID-026"
+  - "REQ-LAN-PEER-001"
+tests:
+  - "CT-ANDROID-JNI-001"
+  - "CT-ANDROID-LAN-PAIRING-001"
+  - "CT-LAN-PAIRING-001"
+  - "CT-LAN-SYNC-001"
+  - "CT-DEVICE-ASSIST-001"
+adrs:
+  - "ADR-0021"
+  - "ADR-0038"
+  - "ADR-0059"
+context_refs:
+  - "docs/03-functional-requirements.md#REQ-ANDROID-001 Compose 客户端 Vault 生命周期"
+  - "docs/03-functional-requirements.md#REQ-ANDROID-021 Android 与桌面局域网发现和配对"
+  - "docs/03-functional-requirements.md#REQ-LAN-PEER-001 局域网客户端发现与可信配对"
+  - "specs/android-client.md#Lifecycle 与平台策略"
+  - "specs/lan-peer-pairing.md#LAN-PAIR-001 范围与生命周期"
+related_changes:
+  - "BUG-2026-063-android-pause-lock"
+  - "CHG-2026-047-android-compose-client"
+  - "CHG-2026-064-android-lan-pairing"
+boundaries:
+  - "本变更取代 BUG-2026-063-android-pause-lock 的 ON_PAUSE 锁定；纯软件自动锁定不申请 WakeLock 且不改变系统锁屏或 Vault 格式"
+  - "Android 局域网接口适配通过 crates/vault-lan-pairing 的 Factory+Adapter 隔离，不得影响 macOS/Windows/Linux 行为"
+  - "保持同一局域网安全边界，不新增跨网 L3 打洞/Mesh VPN 直连"
+risks:
+  - "onPause 放宽不得保留受保护查看弹窗、恢复码明文、PIN 设置或生成器明文草稿，且 AutofillAuthActivity 须维持 onPause 立即取消"
+  - "Android 在不可旁路全流量 VPN 下仍受内核策略路由限制，需公开 API 准确诊断而非进程级劫持网络"
+next:
+  - "完成 Rust Factory+Adapter 接口策略、Android Application 级自动锁定与网络诊断通知实现并运行全套测试与真机安装"

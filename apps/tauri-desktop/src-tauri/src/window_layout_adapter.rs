@@ -223,6 +223,8 @@ pub(crate) trait WindowChromeAdapter: Send + Sync + fmt::Debug {
         work_area: WorkAreaBounds,
         outer_size: LogicalWindowSize,
     ) -> CenteredWindowPosition;
+
+    fn activate_and_focus_window(&self, app: &tauri::AppHandle, window: &WebviewWindow);
 }
 
 #[derive(Debug, Default)]
@@ -337,6 +339,50 @@ impl WindowChromeAdapter for MacOsWindowChromeAdapter {
     ) -> CenteredWindowPosition {
         centered_logical_position(work_area, outer_size)
     }
+
+    fn activate_and_focus_window(&self, app: &tauri::AppHandle, window: &WebviewWindow) {
+        #[cfg(target_os = "macos")]
+        {
+            let _ = app.set_dock_visibility(true);
+            let win = window.clone();
+            let _ = window.run_on_main_thread(move || {
+                unsafe {
+                    let ns_app: *mut objc2::runtime::AnyObject =
+                        objc2::msg_send![objc2::class!(NSApplication), sharedApplication];
+                    if !ns_app.is_null() {
+                        let _: () = objc2::msg_send![
+                            ns_app,
+                            activateIgnoringOtherApps: objc2::runtime::Bool::YES
+                        ];
+                    }
+                }
+                let _ = win.unminimize();
+                let _ = win.show();
+                let _ = win.set_focus();
+                if let Ok(ns_window_ptr) = win.ns_window()
+                    && !ns_window_ptr.is_null()
+                {
+                    unsafe {
+                        if let Some(ns_window) = objc2::rc::Retained::retain(
+                            ns_window_ptr.cast::<objc2::runtime::AnyObject>(),
+                        ) {
+                            let _: () = objc2::msg_send![
+                                &*ns_window,
+                                makeKeyAndOrderFront: std::ptr::null::<objc2::runtime::AnyObject>()
+                            ];
+                        }
+                    }
+                }
+            });
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = app;
+            let _ = window.unminimize();
+            let _ = window.show();
+            let _ = window.set_focus();
+        }
+    }
 }
 
 impl WindowChromeAdapter for WindowsWindowChromeAdapter {
@@ -387,6 +433,12 @@ impl WindowChromeAdapter for WindowsWindowChromeAdapter {
         .round() as i32;
         CenteredWindowPosition::Physical { x, y }
     }
+
+    fn activate_and_focus_window(&self, _app: &tauri::AppHandle, window: &WebviewWindow) {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
 }
 
 impl WindowChromeAdapter for LinuxWindowChromeAdapter {
@@ -413,6 +465,12 @@ impl WindowChromeAdapter for LinuxWindowChromeAdapter {
         outer_size: LogicalWindowSize,
     ) -> CenteredWindowPosition {
         centered_logical_position(work_area, outer_size)
+    }
+
+    fn activate_and_focus_window(&self, _app: &tauri::AppHandle, window: &WebviewWindow) {
+        let _ = window.unminimize();
+        let _ = window.show();
+        let _ = window.set_focus();
     }
 }
 

@@ -363,10 +363,8 @@ impl AssistHost {
         )
         .map_err(|_| ())?
         .enable_addr_auto();
-        info.set_interfaces(vec![IfKind::Predicate(IfPredicate::new(move |i| {
-            usable_interface_address(i.ip()) && (!ipv4_only || i.ip().is_ipv4())
-        }))]);
-        let daemon = ServiceDaemon::new().map_err(|_| ())?;
+        info.set_interfaces(vec![interface_policy::advertising_predicate(ipv4_only)]);
+        let daemon = interface_policy::daemon_for_lan()?;
         if daemon.register(info).is_err() {
             shutdown_daemon(&daemon);
             return Err(());
@@ -778,7 +776,7 @@ impl AssistClient {
     ) -> Result<Self, ()> {
         let id = Arc::new(Identity::load_or_create(credentials.as_ref()).map_err(|_| ())?);
         let trust = TrustStore::with_credentials(path, credentials);
-        let daemon = ServiceDaemon::new().map_err(|_| ())?;
+        let daemon = interface_policy::daemon_for_lan()?;
         let events = daemon.browse(SERVICE).map_err(|_| ())?;
         let stop = Arc::new(AtomicBool::new(false));
         let remotes = Arc::new(Mutex::new(Vec::<Remote>::new()));
@@ -805,22 +803,14 @@ impl AssistClient {
                                     continue;
                                 }
                                 r.retain(|e| e.full != info.get_fullname());
-                                for ip in info.get_addresses().iter().take(MAX_ENDPOINT_ADDRESSES) {
-                                    if !same_link(ip.to_ip_addr()) || r.len() >= 32 {
-                                        continue;
+                                for address in interface_policy::select_endpoint_addresses(
+                                    info.get_addresses(),
+                                    info.get_port(),
+                                    MAX_ENDPOINT_ADDRESSES,
+                                ) {
+                                    if r.len() >= 32 {
+                                        break;
                                     }
-                                    let address = match ip {
-                                        ScopedIp::V4(v) => {
-                                            SocketAddr::new(IpAddr::V4(*v.addr()), info.get_port())
-                                        }
-                                        ScopedIp::V6(v) => SocketAddr::V6(SocketAddrV6::new(
-                                            *v.addr(),
-                                            info.get_port(),
-                                            0,
-                                            v.scope_id().index,
-                                        )),
-                                        _ => continue,
-                                    };
                                     r.push(Remote {
                                         address,
                                         instance: instance.into(),

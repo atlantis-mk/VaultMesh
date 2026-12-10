@@ -8,6 +8,7 @@
   <array>
     <string>_vaultmesh-pair._tcp</string>
     <string>_vaultmesh-sync._tcp</string>
+    <string>_vm-assist._tcp</string>
   </array>
 </dict>
 </plist>

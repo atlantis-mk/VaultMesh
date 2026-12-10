@@ -5,12 +5,13 @@ export type SaveCapturePromptDetails = {
   hostname: string;
   labels: string[];
   update: boolean;
+  requiresUnlock?: boolean;
   expiresAt?: number;
   actions?: { login?: "new" | "update"; identity?: "new" | "update"; card?: "new" | "update"; secret?: "new" | "update"; ssh?: "new" | "update" };
 };
 
 type Decision = "save" | "ignore";
-type DecisionResult = { status: "saved" | "discarded" | "expired" | "failed" | "unsupported-page" };
+type DecisionResult = { status: "saved" | "unchanged" | "discarded" | "expired" | "failed" | "unsupported-page" };
 export type SaveCaptureQueueFailure = "account-check-failed" | "save-check-failed" | "background-outdated" | "background-unavailable" | "unsupported-page" | "invalid-response";
 
 export class SaveCapturePrompt {
@@ -129,7 +130,7 @@ export class SaveCapturePrompt {
     delete this.#host.dataset.vaultmeshQueueFailure;
     this.#title.textContent = saveCapturePromptTitle(details);
     this.#host.dataset.vaultmeshPromptTitle = this.#title.textContent;
-    this.#status.textContent = "";
+    this.#status.textContent = details.requiresUnlock ? "点击保存后将请求解锁 VaultMesh。" : "";
     this.#status.removeAttribute("data-state");
     this.#saveButton.textContent = saveCapturePromptActionLabel(details);
     this.#ignoreButton.textContent = "忽略";
@@ -185,11 +186,15 @@ export class SaveCapturePrompt {
     this.#busy = true;
     this.#saveButton.disabled = true;
     this.#ignoreButton.disabled = true;
-    this.#status.textContent = decision === "save" ? "正在保存…" : "正在忽略…";
+    this.#status.textContent = decision === "save"
+      ? (this.#details.requiresUnlock ? "正在等待解锁 VaultMesh…" : "正在保存…")
+      : "正在忽略…";
     const result = await this.#onDecision(captureId, decision).catch(() => ({ status: "failed" as const }));
     if (this.#details?.captureId !== captureId) return;
-    if (result.status === "saved") {
-      this.#status.textContent = "已保存到 VaultMesh。";
+    if (result.status === "saved" || result.status === "unchanged") {
+      this.#status.textContent = result.status === "unchanged"
+        ? "保险库中已有相同信息，无需重复保存。"
+        : "已保存到 VaultMesh。";
       this.#status.dataset.state = "success";
       this.#hideTimer = setTimeout(() => this.hide(), 1_500);
       return;

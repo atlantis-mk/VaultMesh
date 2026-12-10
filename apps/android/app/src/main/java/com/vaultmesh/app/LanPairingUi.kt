@@ -40,6 +40,7 @@ internal fun LanDevicesPage(
     modifier: Modifier = Modifier,
     syncContent: @Composable () -> Unit = {},
     deviceSettings: @Composable (LanTrusted) -> Unit = {},
+    vpnDiagnostics: LanVpnDiagnostics = LanVpnDiagnostics(),
 ) {
     val status = panel.status
     var settingsRef by remember { mutableStateOf<String?>(null) }
@@ -104,6 +105,26 @@ internal fun LanDevicesPage(
                 }
             }
             syncContent()
+            if (vpnDiagnostics.vpnMayInterceptLan) {
+                Surface(
+                    shape = RoundedCornerShape(16.dp),
+                    color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.7f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth().padding(14.dp),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.Top,
+                    ) {
+                        LanIcon(R.drawable.ic_lan_error_outline, Modifier.size(20.dp))
+                        Text(
+                            "检测到活跃 VPN 正在接管默认网络路由，可能导致局域网发现或电脑连接手机受阻。建议在 VPN 中开启「绕过局域网」或排除 VaultMesh；如单向连接受阻，也可尝试从另一台设备发起配对。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                        )
+                    }
+                }
+            }
             DiscoveryPanel(panel, if (hasDialog) null else panel.error, onStart, onStop)
             if (status?.discoverable == true) {
                 val nearby = status.nearby.filter { device -> status.trusted.none { it.pairingRef == device.pairingRef } }
@@ -133,11 +154,32 @@ internal fun LanDevicesPage(
                                 Text(lanStatusLabel(device.status), style = MaterialTheme.typography.bodyMedium,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
-                            if (device.status == "connecting") CircularProgressIndicator(Modifier.size(24.dp), strokeWidth = 2.dp)
-                            else if (device.status !in setOf("connected", "code-attempts-exhausted", "identity-changed", "peer-identity-rejected")) {
-                                FilledTonalButton(onClick = { onSelectPair(device.pairingRef) }, enabled = !panel.busy,
-                                    colors = ButtonDefaults.filledTonalButtonColors(containerColor = MaterialTheme.colorScheme.primaryContainer,
-                                        contentColor = MaterialTheme.colorScheme.primary)) { Text("配对") }
+                            when {
+                                device.status == "connecting" -> {
+                                    CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                                    TextButton(onClick = onStop, enabled = !panel.busy) { Text("取消配对") }
+                                }
+                                device.status == "connected" -> Unit
+                                device.status in TERMINAL_PAIRING_ERRORS -> {
+                                    OutlinedButton(
+                                        onClick = onStop,
+                                        enabled = !panel.busy,
+                                        colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error),
+                                    ) { Text("取消配对") }
+                                }
+                                isPairingFailureStatus(device.status) -> {
+                                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                                        TextButton(onClick = onStop, enabled = !panel.busy) { Text("取消配对") }
+                                        FilledTonalButton(onClick = { onSelectPair(device.pairingRef) }, enabled = !panel.busy,
+                                            colors = ButtonDefaults.filledTonalButtonColors(containerColor = MaterialTheme.colorScheme.primaryContainer,
+                                                contentColor = MaterialTheme.colorScheme.primary)) { Text("配对") }
+                                    }
+                                }
+                                else -> {
+                                    FilledTonalButton(onClick = { onSelectPair(device.pairingRef) }, enabled = !panel.busy,
+                                        colors = ButtonDefaults.filledTonalButtonColors(containerColor = MaterialTheme.colorScheme.primaryContainer,
+                                            contentColor = MaterialTheme.colorScheme.primary)) { Text("配对") }
+                                }
                             }
                         }
                     }
@@ -178,6 +220,9 @@ internal fun LanDevicesPage(
     }
     if (panel.pairingRef != null) {
         val pending = panel.busy || panel.pairingPending
+        val activePeerStatus = status?.nearby?.firstOrNull { it.pairingRef == panel.pairingRef }?.status
+        val canCancelPairingSession = panel.pairingPending || panel.error != null ||
+            (activePeerStatus != null && isPairingFailureStatus(activePeerStatus))
         AlertDialog(
             containerColor = MaterialTheme.colorScheme.surface,
             onDismissRequest = { if (!pending) onCancelAction() },
@@ -200,8 +245,8 @@ internal fun LanDevicesPage(
                 }
             },
             dismissButton = {
-                TextButton(onClick = if (panel.pairingPending) onStop else onCancelAction, enabled = !panel.busy) {
-                    Text(if (panel.pairingPending) "停止配对" else "取消")
+                TextButton(onClick = if (canCancelPairingSession) onStop else onCancelAction, enabled = !panel.busy) {
+                    Text(if (canCancelPairingSession) "取消配对" else "取消")
                 }
             },
             confirmButton = {

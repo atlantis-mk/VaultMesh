@@ -53,6 +53,7 @@ export function AgentUnlockWindow() {
   const [scopeBusy, setScopeBusy] = useState(false);
   const [deadline, setDeadline] = useState(0);
   const [remaining, setRemaining] = useState(AGENT_UNLOCK_WAIT_MILLIS);
+  const [focusTrigger, setFocusTrigger] = useState(0);
   const statusRef = useRef<UnlockStatus | null>(null);
   const activeUnlockRef = useRef('');
   const lastExpiresAtRef = useRef(0);
@@ -134,6 +135,7 @@ export function AgentUnlockWindow() {
     };
     register('agent-unlock-requested', () => {
       setError(null);
+      setFocusTrigger((count) => count + 1);
       void refresh().catch((reason) => setError(message(reason)));
     });
     register('agent-unlock-expired', () => {
@@ -256,6 +258,7 @@ export function AgentUnlockWindow() {
         bridge={bridge}
         hasVault={status.access.hasVault}
         unlockRef={status.request.unlockRef}
+        focusTrigger={focusTrigger}
         request={status.request}
         pin={status.pin}
         biometric={status.biometric}

@@ -94,7 +94,10 @@ class LanSyncService : Service() {
         multicast?.let { runCatching { if (it.isHeld) it.release() } }
         multicast = null
     }
-    override fun onTaskRemoved(rootIntent: Intent?) { stopSelf() }
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        (application as? VaultApplication)?.lockController?.onTaskOrActivityDestroyed(isChangingConfigurations = false)
+        stopSelf()
+    }
     override fun onDestroy() {
         destroyed = true
         scope.cancel()
@@ -120,7 +123,7 @@ class LanSyncService : Service() {
             catch (_: RuntimeException) { state = "系统未允许启动同步服务，请重试。" }
         }
         fun networkAllowed(context: Context): Boolean = lanNetwork(context) != null
-        private fun lanNetwork(context: Context): Network? {
+        internal fun lanNetwork(context: Context): Network? {
             if (Build.VERSION.SDK_INT >= 37 && ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_LOCAL_NETWORK) != PackageManager.PERMISSION_GRANTED) return null
             val connectivity = context.getSystemService(ConnectivityManager::class.java)
             // A LAN does not need internet validation. Android can choose cellular

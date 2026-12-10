@@ -9,6 +9,7 @@ use vaultmesh_sync::SyncRuntime;
 
 const SYNC_SERVICE: &str = "_vaultmesh-sync._tcp.local.";
 const SYNC_PROTOCOL: u8 = 2;
+const REVERSE_DIAL_DELAY: Duration = Duration::from_secs(3);
 #[path = "lan_sync_session.rs"]
 mod persistent;
 const RETRY_DELAY: Duration = Duration::from_secs(1);
@@ -74,6 +75,7 @@ struct Context<R: SyncRuntime> {
     changes: Arc<AtomicU64>,
     hub: Arc<vaultmesh_sync::relay::RelayHub>,
     active_peers: Arc<Mutex<HashSet<String>>>,
+    active_instances: Arc<Mutex<HashSet<String>>>,
     handshakes: Arc<AtomicUsize>,
     bootstraps: Arc<SessionRegistry>,
     #[cfg(test)]
@@ -94,6 +96,7 @@ impl<R: SyncRuntime> Clone for Context<R> {
             changes: self.changes.clone(),
             hub: self.hub.clone(),
             active_peers: self.active_peers.clone(),
+            active_instances: self.active_instances.clone(),
             handshakes: self.handshakes.clone(),
             bootstraps: self.bootstraps.clone(),
             #[cfg(test)]
@@ -318,6 +321,7 @@ impl<R: SyncRuntime> LanSyncService<R> {
             Arc::new(Identity::load_or_create(self.trust.credentials.as_ref()).map_err(|_| ())?);
         let listener = bind_listener().map_err(|_| ())?;
         listener.set_nonblocking(true).map_err(|_| ())?;
+        let ipv4_only = listener.local_addr().map_err(|_| ())?.is_ipv4();
         let instance = random_token();
         let nonce = random_token();
         let hostname = format!("{}.local.", random_token());
@@ -332,11 +336,9 @@ impl<R: SyncRuntime> LanSyncService<R> {
         )
         .map_err(|_| ())?
         .enable_addr_auto();
-        info.set_interfaces(vec![IfKind::Predicate(IfPredicate::new(|interface| {
-            usable_interface_address(interface.ip())
-        }))]);
+        info.set_interfaces(vec![interface_policy::advertising_predicate(ipv4_only)]);
         let fullname = info.get_fullname().to_owned();
-        let daemon = ServiceDaemon::new().map_err(|_| ())?;
+        let daemon = interface_policy::daemon_for_lan()?;
         if daemon.register(info).is_err() {
             shutdown_daemon(&daemon);
             return Err(());
@@ -364,6 +366,7 @@ impl<R: SyncRuntime> LanSyncService<R> {
             changes: self.changes.clone(),
             hub: self.runtime.lock().map_err(|_| ())?.sync_relay(),
             active_peers: Arc::new(Mutex::new(HashSet::new())),
+            active_instances: Arc::new(Mutex::new(HashSet::new())),
             handshakes: Arc::new(AtomicUsize::new(0)),
             bootstraps: bootstraps.clone(),
             #[cfg(test)]
@@ -387,12 +390,23 @@ impl<R: SyncRuntime> Drop for LanSyncService<R> {
     }
 }
 
+fn discovery_dial_ready(
+    own_instance: &str,
+    peer_instance: &str,
+    discovered_at: Instant,
+    now: Instant,
+    reverse_dial_delay: Duration,
+) -> bool {
+    own_instance < peer_instance || now.saturating_duration_since(discovered_at) >= reverse_dial_delay
+}
+
 fn run_discovery<R: SyncRuntime>(
     listener: TcpListener,
     browse: mdns_sd::Receiver<ServiceEvent>,
     context: Context<R>,
 ) {
     let mut endpoints = HashMap::<String, Endpoint>::new();
+    let mut discovered_at = HashMap::<String, Instant>::new();
     let attempted = Arc::new(Mutex::new(HashMap::<String, Retry>::new()));
     let busy = Arc::new(Mutex::new(HashSet::new()));
     let workers = Arc::new(AtomicUsize::new(0));
@@ -412,28 +426,19 @@ fn run_discovery<R: SyncRuntime>(
                     {
                         continue;
                     }
-                    let addresses: Vec<_> = info
-                        .get_addresses()
-                        .iter()
-                        .filter(|ip| same_link(ip.to_ip_addr()))
-                        .filter_map(|ip| match ip {
-                            ScopedIp::V4(v4) => {
-                                Some(SocketAddr::new(IpAddr::V4(*v4.addr()), info.get_port()))
-                            }
-                            ScopedIp::V6(v6) => Some(SocketAddr::V6(SocketAddrV6::new(
-                                *v6.addr(),
-                                info.get_port(),
-                                0,
-                                v6.scope_id().index,
-                            ))),
-                            _ => None,
-                        })
-                        .collect();
+                    let addresses = interface_policy::select_endpoint_addresses(
+                        info.get_addresses(),
+                        info.get_port(),
+                        MAX_ENDPOINT_ADDRESSES,
+                    );
                     if addresses.is_empty()
                         || endpoints.len() >= MAX_PEERS && !endpoints.contains_key(instance)
                     {
                         continue;
                     }
+                    discovered_at
+                        .entry(instance.into())
+                        .or_insert_with(Instant::now);
                     endpoints.insert(
                         instance.into(),
                         Endpoint {
@@ -446,6 +451,7 @@ fn run_discovery<R: SyncRuntime>(
                 }
                 ServiceEvent::ServiceRemoved(_, fullname) => {
                     endpoints.retain(|_, e| e.fullname != fullname);
+                    discovered_at.retain(|id, _| endpoints.contains_key(id));
                     if let Ok(mut retries) = attempted.lock() {
                         retries.retain(|id, _| endpoints.contains_key(id));
                     }
@@ -459,12 +465,26 @@ fn run_discovery<R: SyncRuntime>(
         {
             spawn_worker(socket, false, None, context.clone(), workers.clone());
         }
+        let now = Instant::now();
         for ep in endpoints.values() {
-            if context.instance >= ep.instance
+            let first_seen = *discovered_at.get(&ep.instance).unwrap_or(&now);
+            let instance_active = context
+                .active_instances
+                .lock()
+                .map(|instances| instances.contains(&ep.instance))
+                .unwrap_or(true);
+            if instance_active
+                || !discovery_dial_ready(
+                    &context.instance,
+                    &ep.instance,
+                    first_seen,
+                    now,
+                    REVERSE_DIAL_DELAY,
+                )
                 || workers.load(Ordering::Acquire) >= MAX_PEERS + MAX_HANDSHAKES
                 || attempted
                     .lock()
-                    .map(|r| r.get(&ep.instance).is_some_and(|r| Instant::now() < r.next))
+                    .map(|r| r.get(&ep.instance).is_some_and(|r| now < r.next))
                     .unwrap_or(true)
             {
                 continue;
@@ -824,6 +844,7 @@ mod tests {
             changes: Arc::new(AtomicU64::new(0)),
             hub,
             active_peers: Arc::new(Mutex::new(HashSet::new())),
+            active_instances: Arc::new(Mutex::new(HashSet::new())),
             handshakes: Arc::new(AtomicUsize::new(0)),
             bootstraps: Arc::new(SessionRegistry::default()),
             #[cfg(test)]
@@ -1082,6 +1103,57 @@ mod tests {
             .revoke(&format!("lan-peer-{}", b.identity.device_id))
             .unwrap();
         assert!(connect(&a, &b).0.is_err());
+        cleanup(&a);
+        cleanup(&b);
+    }
+
+    #[test]
+    fn ct_lan_sync_reverse_dial_fallback_and_duplicate_peer_safety() {
+        let a = context("rev-a");
+        let b = context("rev-b");
+        trust(&a, &b);
+        trust(&b, &a);
+        let t0 = Instant::now();
+        assert!(discovery_dial_ready("0001", "ffff", t0, t0, REVERSE_DIAL_DELAY));
+        assert!(!discovery_dial_ready("ffff", "0001", t0, t0 + Duration::from_secs(1), REVERSE_DIAL_DELAY));
+        assert!(discovery_dial_ready(
+            "ffff",
+            "0001",
+            t0,
+            t0 + REVERSE_DIAL_DELAY,
+            REVERSE_DIAL_DELAY
+        ));
+
+        // Establish one active session and ensure a concurrent duplicate session
+        // exits cleanly without marking the peer as "failed" and clears active_instances on close.
+        let handles = live(&a, &b);
+        until(|| a.active_instances.lock().unwrap().contains(&b.instance));
+        until(|| b.active_instances.lock().unwrap().contains(&a.instance));
+
+        let dup_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let dup_addr = dup_listener.local_addr().unwrap();
+        let dup_server = b.clone();
+        let srv_handle = thread::spawn(move || {
+            let (sock, _) = dup_listener.accept().unwrap();
+            persistent::exchange(sock, false, None, &dup_server)
+        });
+        let cli_res = persistent::exchange(
+            TcpStream::connect(dup_addr).unwrap(),
+            true,
+            Some((b.instance.clone(), b.nonce.clone())),
+            &a,
+        );
+        assert_eq!(cli_res, Ok(()));
+        assert_eq!(srv_handle.join().unwrap(), Ok(()));
+        let peer_b = format!("lan-peer-{}", b.identity.device_id);
+        assert_ne!(
+            a.states.lock().unwrap().get(&peer_b).map(|s| s.state.as_str()),
+            Some("failed")
+        );
+
+        stop_live(&[&a, &b], handles);
+        assert!(a.active_instances.lock().unwrap().is_empty());
+        assert!(b.active_instances.lock().unwrap().is_empty());
         cleanup(&a);
         cleanup(&b);
     }

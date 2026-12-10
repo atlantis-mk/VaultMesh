@@ -40,14 +40,27 @@ test('CT-ANDROID-JNI-001: debug install is isolated from the product application
   assert.match(build, /release\s*\{[\s\S]*isMinifyEnabled\s*=\s*true/);
 });
 
-test('CT-ANDROID-JNI-001: activity locks on background and protects its window', () => {
+test('CT-ANDROID-JNI-001: activity uses pure-software monotonic auto-lock controller and protects window', () => {
+  const manifest = read('apps/android/app/src/main/AndroidManifest.xml');
+  assert.match(manifest, /android:name="\.VaultApplication"/);
+  assert.doesNotMatch(manifest, /REQUEST_IGNORE_BATTERY_OPTIMIZATIONS|WAKE_LOCK/);
+  const app = read('apps/android/app/src/main/java/com/vaultmesh/app/VaultApplication.kt');
+  assert.match(app, /SystemClock\.elapsedRealtime\(\)/);
+  assert.match(app, /Intent\.ACTION_SCREEN_OFF/);
+  assert.match(app, /lockController\.onScreenOff\(\)/);
+  const controller = read('apps/android/app/src/main/java/com/vaultmesh/app/VaultLockController.kt');
+  assert.match(controller, /enum class AutoLockTimeout/);
+  assert.match(controller, /fun enforceLockBeforeForeground\([\s\S]*screenLockedWhileAway[\s\S]*isDeviceLocked[\s\S]*elapsedBg/);
+  assert.match(controller, /fun onTaskOrActivityDestroyed\([\s\S]*lockNow\(\)/);
   const activity = read('apps/android/app/src/main/java/com/vaultmesh/app/MainActivity.kt');
   assert.match(activity, /window\.addFlags\(WindowManager\.LayoutParams\.FLAG_SECURE\)/);
-  assert.match(activity, /private fun lockForLeavingForeground\(\)[\s\S]*viewModel\.lock\(\)/);
-  assert.match(activity, /override fun onPause\(\)\s*\{\s*lockForLeavingForeground\(\)\s*super\.onPause\(\)/);
-  assert.match(activity, /override fun onStop\(\)[\s\S]*lockForLeavingForeground\(\)\s*super\.onStop\(\)/);
+  assert.match(activity, /override fun onStart\(\)\s*\{[\s\S]*enforceLockBeforeForeground\([\s\S]*super\.onStart\(\)/);
+  assert.match(activity, /override fun onPause\(\)[\s\S]*viewModel\.clearSensitiveTransientUi\(\)/);
+  assert.match(activity, /override fun onStop\(\)[\s\S]*onActivityBackgrounded\(/);
+  assert.match(activity, /override fun onDestroy\(\)[\s\S]*onTaskOrActivityDestroyed\(/);
   const viewModel = read('apps/android/app/src/main/java/com/vaultmesh/app/VaultViewModel.kt');
-  assert.match(viewModel, /fun lock\(\)[\s\S]*markLocked\(\)[\s\S]*synchronized\(nativeCallGate\)[\s\S]*VaultNativeBridge\.lock\(\)/);
+  assert.match(viewModel, /fun clearSensitiveTransientUi\(\)/);
+  assert.match(viewModel, /fun lock\([\s\S]*markLocked\(\)[\s\S]*synchronized\(nativeCallGate\)[\s\S]*VaultNativeBridge\.lock\(\)/);
   assert.match(activity, /VaultNativeBridge\.initialize\(filesDir\.absolutePath\)/);
 });
 
@@ -174,7 +187,7 @@ test('CT-ANDROID-LAN-PAIRING-001: devices tab owns the paired list without a dia
   assert.match(devices, /DisposableEffect\(Unit\)[\s\S]*onNearby\(\)[\s\S]*onDispose \{ onLeaveNearby\(\) \}/);
   assert.match(devices, /nearbyContent\(Modifier.padding\(padding\)\)/);
   assert.doesNotMatch(devices, /HomeActionCard|打开附近设备/);
-  assert.match(activity, /onNearby, onLocked, nearbyContent/);
+  assert.match(activity, /onNearby, onLocked,[\s\S]*nearbyContent/);
   assert.match(activity, /nearbyContent = \{ modifier ->[\s\S]*LanDevicesPage\(/);
   const page = ui.slice(0, ui.indexOf("if (settingsPeer != null && !hasDialog)"));
   assert.doesNotMatch(page, /AlertDialog|Dialog\(/);
@@ -209,8 +222,7 @@ test('CT-ANDROID-LAN-PAIRING-001: Android shares protocol and closes discovery w
   assert.match(shared, /const PROTOCOL_TXT: &str = "2\.0"/);
   assert.match(shared, /spake2_conflux/);
   assert.match(credentials, /XChaCha20Poly1305/);
-  assert.match(activity, /override fun onPause\(\)[\s\S]*lockForLeavingForeground\(\)/);
-  assert.match(activity, /lockForLeavingForeground\(\)[\s\S]*closeLanPanel\(\)/);
+  assert.match(activity, /override fun onStop\(\)[\s\S]*closeLanPanel\(\)/);
   assert.match(activity, /ACCESS_LOCAL_NETWORK/);
   assert.match(activity, /releaseLanMulticast\(\)/);
 });
@@ -247,7 +259,9 @@ test('CT-ANDROID-JNI-017: biometric quick unlock keeps Vault Key in Rust and bin
   assert.match(service, /ATOMIC_MOVE/);
   const activity = read('apps/android/app/src/main/java/com/vaultmesh/app/MainActivity.kt');
   assert.match(activity, /BiometricPrompt\.CryptoObject\(cipher\)/);
-  assert.match(activity, /private fun lockForLeavingForeground\(\)[\s\S]*biometricPrompt\?\.cancelAuthentication\(\)[\s\S]*viewModel\.lock\(\)/);
+  assert.match(activity, /private fun resetMainUiAfterLock\([\s\S]*biometricPrompt\?\.cancelAuthentication\(\)/);
+  assert.match(activity, /override fun onStop\(\)[\s\S]*biometricPrompt\?\.cancelAuthentication\(\)/);
+  assert.match(activity, /handleExternalLock\(\)[\s\S]*viewModel\.lock\(/);
   const viewModel = read('apps/android/app/src/main/java/com/vaultmesh/app/VaultViewModel.kt');
   assert.match(viewModel, /fun prepareBiometricUnlock\([\s\S]*VaultNativeBridge::prepareBiometricUnlock/);
   assert.match(viewModel, /fun unlockWithBiometricSecret\([\s\S]*VaultNativeBridge\.unlockWithBiometricSecret\(secret\)/);
@@ -259,7 +273,7 @@ test('CT-ANDROID-JNI-017/018: locked UI presents one method and auto-prompts onl
     activity.indexOf('private fun RestoreBackupDialog('));
   assert.match(activity, /override fun onResume\(\)[\s\S]*unlockForegroundReady = true/);
   const resumed = activity.slice(activity.indexOf('override fun onResume()'), activity.indexOf('private val requestLocalNetworkPermission'));
-  assert.match(resumed, /if \(!pinStatusReady\) refreshPinStatus\(\)/);
+  assert.match(resumed, /if \([^)]*!pinStatusReady\) refreshPinStatus\(\)/);
   assert.match(activity, /override fun onStart\(\)[\s\S]*foregroundVisit \+= 1/);
   assert.doesNotMatch(resumed, /foregroundVisit \+= 1/);
   assert.match(activity, /autoBiometricVisit == foregroundVisit[\s\S]*biometricFlow == null\) showUnlockFallback\(\)/);
@@ -267,7 +281,7 @@ test('CT-ANDROID-JNI-017/018: locked UI presents one method and auto-prompts onl
   assert.match(activity, /onAuthenticationSucceeded\(result: BiometricPrompt.AuthenticationResult\) \{\s*if \(generation != foregroundGeneration\) return/);
   assert.match(activity, /onAuthenticationError\(errorCode: Int, errString: CharSequence\) \{\s*if \(generation != foregroundGeneration\) return/);
   assert.match(activity, /onAuthenticationError\([\s\S]*showUnlockFallback\(\)/);
-  assert.match(activity, /lockForLeavingForeground\(\)[\s\S]*unlockForegroundReady = false/);
+  assert.match(activity, /private fun resetMainUiAfterLock\([\s\S]*unlockForegroundReady = false/);
   assert.match(locked, /if \(state\.status == "locked" && unlockMethod == UnlockMethod\.BiometricPending\) return/);
   assert.match(locked, /if \(pinActive\) \{[\s\S]*repeat\(6\)[\s\S]*onPinDigit\(key\)/);
   assert.match(activity, /private fun enterPinDigit\([\s\S]*pinDraft \+= digit[\s\S]*if \(pinDraft\.length == 6\) unlockWithPin\(\)/);

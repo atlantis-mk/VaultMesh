@@ -660,13 +660,12 @@ pub(super) fn show_agent_unlock_window(app: &AppHandle) {
         )
     {
         if !window.is_focused().unwrap_or(false) {
-            let _ = window.set_focus();
+            crate::window_layout_adapter::WindowChromeFactory::create()
+                .activate_and_focus_window(app, &window);
         }
         let _ = app.emit_to(AGENT_UNLOCK_WINDOW_LABEL, "agent-unlock-requested", ());
         return;
     }
-    #[cfg(target_os = "macos")]
-    let _ = app.set_dock_visibility(true);
     let window = app
         .get_webview_window(AGENT_UNLOCK_WINDOW_LABEL)
         .or_else(|| build_agent_unlock_window(app, true));
@@ -675,9 +674,8 @@ pub(super) fn show_agent_unlock_window(app: &AppHandle) {
     if !was_visible {
         crate::window_layout_adapter::center_window_on_current_monitor(&window, None);
     }
-    let _ = window.unminimize();
-    let _ = window.show();
-    let _ = window.set_focus();
+    crate::window_layout_adapter::WindowChromeFactory::create()
+        .activate_and_focus_window(app, &window);
     let _ = app.emit_to(AGENT_UNLOCK_WINDOW_LABEL, "agent-unlock-requested", ());
 }
 
@@ -943,5 +941,23 @@ mod tests {
             RemoveResponderOutcome::EntryRemoved
         );
         assert!(queue.entry_expires_at(&reprompt_ref).is_none());
+    }
+
+    #[test]
+    fn show_agent_unlock_window_activates_and_focuses_via_chrome_adapter() {
+        let source = include_str!("agent_unlock_window.rs");
+        let start = source
+            .find("pub(super) fn show_agent_unlock_window")
+            .expect("show_agent_unlock_window helper");
+        let end = source[start..]
+            .find("pub(super) fn expire_agent_unlock_window")
+            .map(|offset| start + offset)
+            .expect("show_agent_unlock_window boundary");
+        let helper = &source[start..end];
+        assert_eq!(
+            helper.matches("activate_and_focus_window").count(),
+            2,
+            "both merged refocus and wake paths must activate and focus via WindowChromeFactory"
+        );
     }
 }

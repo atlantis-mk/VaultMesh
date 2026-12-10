@@ -234,4 +234,35 @@ class LanDevicesPageTest {
         compose.onNodeWithText("本机配对码").assertDoesNotExist()
         compose.onNodeWithText("开启发现").assertIsEnabled()
     }
+
+    @Test fun pairingErrorShowsCancelPairingInDialogAndRowAndResetsDiscovery() {
+        val active = idle.copy(
+            discoverable = true,
+            pairingCode = "482716",
+            expiresAt = System.currentTimeMillis() + 582_000,
+            nearby = listOf(LanNearby(target, "unverified")),
+        )
+        panel.value = LanPanelState(status = active)
+        render()
+
+        compose.onNodeWithText("配对").performScrollTo().performClick()
+        compose.runOnIdle { panel.value = panel.value.copy(codeInput = "593204") }
+        compose.onNodeWithText("开始配对").performClick()
+        compose.runOnIdle {
+            panel.value = panel.value.withStatus(active.copy(nearby = listOf(LanNearby(target, "transport-failed"))))
+        }
+        compose.onNode(hasText("无法建立安全连接") and hasAnyAncestor(isDialog())).assertIsDisplayed()
+        compose.onNodeWithText("重试").assertIsDisplayed()
+        compose.onNode(hasText("取消配对") and hasAnyAncestor(isDialog())).assertIsEnabled().performClick()
+        compose.onAllNodes(isDialog()).assertCountEquals(0)
+        compose.onNodeWithText("开启发现").assertIsEnabled()
+
+        // Terminal error in nearby row also exposes 取消配对 so user is never stuck.
+        compose.runOnIdle {
+            panel.value = LanPanelState(status = active.copy(nearby = listOf(LanNearby(target, "code-attempts-exhausted"))))
+        }
+        compose.onNodeWithText("对方尝试次数已用完").assertIsDisplayed()
+        compose.onNodeWithText("取消配对").performScrollTo().assertIsEnabled().performClick()
+        compose.onNodeWithText("开启发现").assertIsEnabled()
+    }
 }

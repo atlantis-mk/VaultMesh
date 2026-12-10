@@ -2,7 +2,11 @@ package com.vaultmesh.app
 
 import android.Manifest
 import android.app.Application
+import android.content.Intent
+import android.net.Uri
 import android.os.Build
+import android.os.PowerManager
+import android.provider.Settings
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.*
@@ -119,6 +123,17 @@ internal fun DeviceAssistPanel(peers: List<LanTrusted>, settingsPeer: LanTrusted
                     TextButton(onClick = { permission.launch(arrayOf(Manifest.permission.ACCESS_LOCAL_NETWORK)) }) { Text("本地网络权限") }
                 }
                 TextButton(onClick = { permission.launch(arrayOf(Manifest.permission.RECEIVE_SMS)) }) { Text("短信权限") }
+            }
+            val ignoringBattery = remember(serviceEnabled, permissionResults) {
+                context.getSystemService(PowerManager::class.java)?.isIgnoringBatteryOptimizations(context.packageName) ?: true
+            }
+            if (serviceEnabled && !ignoringBattery) {
+                Text("系统省电策略可能在息屏后限制后台网络连接，可在系统电池设置中允许 VaultMesh 后台运行。", style = MaterialTheme.typography.bodySmall)
+                TextButton(onClick = {
+                    val intent = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+                    val fallback = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", context.packageName, null))
+                    runCatching { context.startActivity(intent) }.onFailure { runCatching { context.startActivity(fallback) } }
+                }) { Text("电池设置") }
             }
         } else error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         val requests = if (settingsPeer != null) status?.optJSONArray("requests") else null

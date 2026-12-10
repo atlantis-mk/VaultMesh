@@ -41,12 +41,13 @@ export function SaveConfirmationApp() {
       setCountdown(saveCaptureCountdown(0));
       return;
     }
+    if (busy) return;
     const update = () => setCountdown(saveCaptureCountdown(prompt.expiresAt));
     update();
     const countdownTimer = setInterval(update, 100);
     const timeout = setTimeout(() => void decide("ignore"), Math.max(0, prompt.expiresAt - Date.now()));
     return () => { clearInterval(countdownTimer); clearTimeout(timeout); };
-  }, [prompt?.captureId, prompt?.expiresAt]);
+  }, [prompt?.captureId, prompt?.expiresAt, busy]);
 
   async function decide(decision: "save" | "ignore") {
     if (!prompt || busy) return;
@@ -61,7 +62,7 @@ export function SaveConfirmationApp() {
       setError("无法连接 VaultMesh 扩展后台。");
       return;
     }
-    if (["saved", "discarded", "expired"].includes(response.data.status)) {
+    if (["saved", "unchanged", "discarded", "expired"].includes(response.data.status)) {
       window.close();
       return;
     }
@@ -84,13 +85,14 @@ export function SaveConfirmationApp() {
             <div className="min-w-0 space-y-0.5">
               <h1 className="text-base font-semibold leading-tight">{saveCapturePromptTitle(prompt)}</h1>
               <p className="truncate text-xs text-muted-foreground">{prompt.hostname} · {prompt.labels.join("、")}</p>
+              {prompt.requiresUnlock ? <p className="text-xs text-muted-foreground">{busy ? "正在等待解锁 VaultMesh…" : "点击保存后将请求解锁 VaultMesh"}</p> : null}
             </div>
           </div>
           <div className="h-1 overflow-hidden rounded-full bg-muted" aria-hidden="true"><div className="h-full origin-left bg-primary transition-transform duration-100 ease-linear" style={{ transform: `scaleX(${countdown.progress})` }} /></div>
           <ToastMessage id="save-confirmation-error" message={error} variant="error" />
           <div className="mt-auto flex justify-end gap-1.5">
             <Button type="button" size="xs" variant="ghost" disabled={busy} onClick={() => void decide("ignore")}>忽略</Button>
-            <Button type="button" size="xs" disabled={busy} autoFocus onClick={() => void decide("save")}>{busy ? "正在处理…" : saveCapturePromptActionLabel(prompt)}</Button>
+            <Button type="button" size="xs" disabled={busy} autoFocus onClick={() => void decide("save")}>{busy ? (prompt.requiresUnlock ? "等待解锁…" : "正在处理…") : saveCapturePromptActionLabel(prompt)}</Button>
           </div>
         </CardContent>
       </Card>

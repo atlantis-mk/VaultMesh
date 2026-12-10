@@ -322,3 +322,206 @@ describe("background AC-2 RPC session-cleanup transitions", () => {
     },
   );
 });
+
+describe("background locked save capture unlock flow", () => {
+  let listener: MessageListener;
+  let pageSender: Browser.runtime.MessageSender;
+  let rpcCalls: Array<{ operation: string; requestId: string; input: Record<string, unknown> }>;
+  let vaultUnlocked: boolean;
+  let unlockOutcome: "unlocked" | "cancelled";
+  let desktopAvailable: boolean;
+  let existingItems: Array<{ id: string; username: string; url?: string | null }>;
+  let passwordChanged: boolean;
+  let createdWindowIds: number[];
+
+  beforeEach(async () => {
+    vi.resetModules();
+    vi.useFakeTimers();
+    ensureBrowserStubs();
+
+    rpcCalls = [];
+    vaultUnlocked = false;
+    unlockOutcome = "unlocked";
+    desktopAvailable = true;
+    existingItems = [];
+    passwordChanged = true;
+    createdWindowIds = [];
+
+    const { persistentNativeConnection } = await import("@/lib/native-connection");
+    vi.spyOn(persistentNativeConnection, "start").mockImplementation(() => undefined);
+    vi.spyOn(persistentNativeConnection, "ensureConnected").mockImplementation(() => undefined);
+    vi.spyOn(persistentNativeConnection, "request").mockImplementation(async (request) => {
+      rpcCalls.push({ operation: request.operation, requestId: request.requestId, input: request.input });
+      if (!desktopAvailable) {
+        return { kind: "vaultmesh.host-status", status: "desktop-unavailable", requestId: request.requestId };
+      }
+      if (request.operation === "vault.status") {
+        return rpcOk(request.requestId, { unlocked: vaultUnlocked, hasVault: true, itemCount: existingItems.length });
+      }
+      if (request.operation === "vault.workspace") {
+        return rpcOk(request.requestId, { ...workspaceSnapshot, items: [] });
+      }
+      if (request.operation === "email.otp.poll") {
+        return rpcOk(request.requestId, { polled: true, boosted: false });
+      }
+      if (request.operation === "browser.unlock.request") {
+        if (unlockOutcome === "unlocked") {
+          vaultUnlocked = true;
+          return rpcOk(request.requestId, { unlocked: true, status: { unlocked: true, hasVault: true, itemCount: existingItems.length } });
+        }
+        return rpcOk(request.requestId, { unlocked: false });
+      }
+      if (request.operation === "items.list") {
+        if (!vaultUnlocked) return rpcErr(request.requestId, "unlock-required", "请先解锁。");
+        return rpcOk(request.requestId, existingItems);
+      }
+      if (request.operation === "browser.autofill.candidates") {
+        if (!vaultUnlocked) return rpcErr(request.requestId, "unlock-required", "请先解锁。");
+        return rpcOk(request.requestId, {
+          status: "ready",
+          candidates: existingItems.map((item) => ({ id: item.id, title: "Example", subtitle: item.username })),
+        });
+      }
+      if (request.operation === "browser.login.password-changed") {
+        if (!vaultUnlocked) return rpcErr(request.requestId, "unlock-required", "请先解锁。");
+        return rpcOk(request.requestId, { changed: passwordChanged });
+      }
+      if (request.operation === "items.detail") {
+        if (!vaultUnlocked) return rpcErr(request.requestId, "unlock-required", "请先解锁。");
+        return rpcOk(request.requestId, { id: request.input.id, title: "Example", username: existingItems[0]?.username ?? "", url: origin });
+      }
+      if (request.operation === "items.add" || request.operation === "items.update") {
+        if (!vaultUnlocked) return rpcErr(request.requestId, "unlock-required", "请先解锁。");
+        return rpcOk(request.requestId, { id: loginId });
+      }
+      throw new Error(`Unexpected RPC operation in save-capture test: ${request.operation}`);
+    });
+
+    const mockMethod = (obj: unknown, key: string, impl: (...args: unknown[]) => unknown) => {
+      const target = obj as Record<string, unknown>;
+      if (typeof target[key] === "function") vi.spyOn(target as Record<string, () => unknown>, key).mockImplementation(impl);
+      else target[key] = vi.fn(impl);
+    };
+    mockMethod(browser.tabs, "get", async () => ({ id: 7, active: true, windowId: 1, url: pageUrl } as Browser.tabs.Tab));
+    mockMethod(browser.tabs, "query", async () => [{ id: 7, active: true, windowId: 1, url: pageUrl } as Browser.tabs.Tab]);
+    mockMethod(browser.tabs, "sendMessage", async () => ({ status: "ignored" }));
+    mockMethod(browser.windows, "get", async () => ({ id: 1, left: 0, top: 0, width: 1200, height: 800 } as Browser.windows.Window));
+    mockMethod(browser.windows, "create", async () => {
+      const id = 100 + createdWindowIds.length;
+      createdWindowIds.push(id);
+      return { id } as Browser.windows.Window;
+    });
+    mockMethod(browser.windows, "remove", async () => undefined);
+    mockMethod(browser.notifications, "getPermissionLevel", async () => "denied");
+    mockMethod(browser.notifications, "create", async () => "notif-1");
+    mockMethod(browser.notifications, "clear", async () => true);
+
+    let capturedListener: MessageListener | undefined;
+    vi.spyOn(browser.runtime.onMessage, "addListener").mockImplementation((cb) => {
+      capturedListener = cb as MessageListener;
+    });
+
+    const bg = (await import("@/entrypoints/background")).default as unknown as { main(): void };
+    bg.main();
+    await flushMicrotasks();
+    listener = capturedListener!;
+    pageSender = {
+      id: browser.runtime.id,
+      origin,
+      url: pageUrl,
+      frameId: 0,
+      tab: { id: 7, active: true, windowId: 1, url: pageUrl } as Browser.tabs.Tab,
+    } as Browser.runtime.MessageSender;
+  });
+
+  afterEach(() => {
+    vi.clearAllTimers();
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+
+  it("queues a save prompt with requiresUnlock while locked, unlocks on save, and adds a new login", async () => {
+    const captureId = crypto.randomUUID();
+    const queued = await listener({
+      kind: "vaultmesh.save-capture",
+      captureId,
+      pageUrl,
+      pageContext: "login",
+      data: { login: { username: "ada@example.test", password: "secret-password" } },
+    }, pageSender);
+    expect(queued).toMatchObject({
+      status: "queued",
+      captureId,
+      requiresUnlock: true,
+      labels: ["登录信息"],
+    });
+    expect(rpcCalls.some((call) => call.operation === "browser.unlock.request")).toBe(false);
+
+    const decision = await listener({
+      kind: "vaultmesh.save-capture-decision",
+      captureId,
+      decision: "save",
+    }, pageSender);
+    expect(decision).toEqual({ status: "saved" });
+    expect(rpcCalls.map((call) => call.operation)).toContain("browser.unlock.request");
+    expect(rpcCalls.map((call) => call.operation)).toContain("items.add");
+  });
+
+  it("reconciles after unlock and returns unchanged without duplicating an existing login", async () => {
+    existingItems = [{ id: loginId, username: "ada@example.test", url: origin }];
+    passwordChanged = false;
+    const captureId = crypto.randomUUID();
+    const queued = await listener({
+      kind: "vaultmesh.save-capture",
+      captureId,
+      pageUrl,
+      pageContext: "login",
+      data: { login: { username: "ada@example.test", password: "existing-password" } },
+    }, pageSender);
+    expect(queued).toMatchObject({ status: "queued", captureId, requiresUnlock: true });
+
+    const decision = await listener({
+      kind: "vaultmesh.save-capture-decision",
+      captureId,
+      decision: "save",
+    }, pageSender);
+    expect(decision).toEqual({ status: "unchanged" });
+    expect(rpcCalls.some((call) => call.operation === "items.add" || call.operation === "items.update")).toBe(false);
+  });
+
+  it("fails closed and clears capture when user cancels desktop unlock", async () => {
+    unlockOutcome = "cancelled";
+    const captureId = crypto.randomUUID();
+    const queued = await listener({
+      kind: "vaultmesh.save-capture",
+      captureId,
+      pageUrl,
+      pageContext: "login",
+      data: { login: { username: "ada@example.test", password: "secret-password" } },
+    }, pageSender);
+    expect(queued).toMatchObject({ status: "queued", captureId, requiresUnlock: true });
+
+    const decision = await listener({
+      kind: "vaultmesh.save-capture-decision",
+      captureId,
+      decision: "save",
+    }, pageSender);
+    expect(decision).toMatchObject({ status: "failed", errorCode: "unlock-cancelled" });
+    expect(rpcCalls.some((call) => call.operation === "items.add")).toBe(false);
+    // Capture was cleared on failure so a replay cannot resurrect it.
+    expect(await listener({ kind: "vaultmesh.save-capture-decision", captureId, decision: "save" }, pageSender)).toEqual({ status: "expired" });
+  });
+
+  it("still fails closed during prepare when desktop is unavailable instead of unlock-required", async () => {
+    desktopAvailable = false;
+    const captureId = crypto.randomUUID();
+    const queued = await listener({
+      kind: "vaultmesh.save-capture",
+      captureId,
+      pageUrl,
+      pageContext: "login",
+      data: { login: { username: "ada@example.test", password: "secret-password" } },
+    }, pageSender);
+    expect(queued).toEqual({ status: "account-check-failed", captureId });
+  });
+});

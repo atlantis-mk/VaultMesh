@@ -142,6 +142,7 @@ export default defineBackground(() => {
     }
     return inFlightBrowserUnlock;
   }
+  activeRequestBrowserUnlock = requestBrowserUnlock;
 
   // A page-triggered autofill/passkey operation may unlock the vault through the
   // desktop window; mirror that into the popup cache, passkey state and OTP polling.
@@ -701,9 +702,11 @@ function lockExtensionWithRetry(attemptsRemaining = 3, onLocked: () => void | Pr
   });
 }
 
+let activeRequestBrowserUnlock: (() => Promise<BrowserUnlockOutcome>) | null = null;
+
 const CREDENTIAL_NOTIFICATION_PREFIX = "vaultmesh-credential-";
 type SaveCapture = { captureId: string; pageUrl: string; pageContext: import("@/lib/protocol").PageContext; data: CapturedSaveData };
-const pendingCredentialCaptures = new Map<string, { capture: SaveCapture; tabId: number; fillOrigin: string; expiresAt: number; timer: ReturnType<typeof setTimeout>; prompt: SaveCaptureQueuedResponse }>();
+const pendingCredentialCaptures = new Map<string, { capture: SaveCapture; tabId: number; fillOrigin: string; expiresAt: number; timer: ReturnType<typeof setTimeout>; prompt: SaveCaptureQueuedResponse; requiresUnlock?: boolean }>();
 const saveCaptureWindows = new Map<string, number>();
 const saveCaptureIdsByWindow = new Map<number, string>();
 const openingSaveCaptureWindows = new Map<string, Promise<void>>();
@@ -750,6 +753,115 @@ async function queueSaveCapture(
   }
 }
 
+function isUnlockRequiredError(error: unknown): boolean {
+  return error instanceof DesktopRpcError && error.code === "unlock-required";
+}
+
+type ReconcileCaptureResult =
+  | { status: "ready"; capture: SaveCapture; deferredUnlock: boolean }
+  | { status: "unchanged" | "account-check-failed" | "save-check-failed"; captureId: string };
+
+async function reconcileCaptureWithVault(
+  initialCapture: SaveCapture,
+  fillOrigin: string,
+  options: { allowDeferredUnlock: boolean },
+): Promise<ReconcileCaptureResult> {
+  let capture = initialCapture;
+  let deferredUnlock = false;
+  let submittedLogin = capture.data.login;
+  let loginCandidates: Array<{ id: string; subtitle: string }> | null = null;
+  if (submittedLogin && !submittedLogin.username && !submittedLogin.loginId && capture.pageContext === "password-change") {
+    try {
+      const defaultLoginId = await rememberedLoginSelection(fillOrigin);
+      if (!defaultLoginId) return { status: "account-check-failed", captureId: capture.captureId };
+      loginCandidates = await loginCandidatesForCapture(submittedLogin, capture.pageUrl, capture.pageContext, fillOrigin);
+      const routedLogin = routeLoginCaptureByDefault(submittedLogin, loginCandidates, defaultLoginId);
+      if (!routedLogin.loginId) return { status: "account-check-failed", captureId: capture.captureId };
+      submittedLogin = routedLogin;
+      capture = { ...capture, data: { ...capture.data, login: routedLogin } };
+    } catch (error) {
+      if (options.allowDeferredUnlock && isUnlockRequiredError(error)) {
+        deferredUnlock = true;
+      } else {
+        return { status: "account-check-failed", captureId: capture.captureId };
+      }
+    }
+  }
+  if (!deferredUnlock && submittedLogin?.username) {
+    try {
+      const candidates = loginCandidates
+        ?? await loginCandidatesForCapture(submittedLogin, capture.pageUrl, capture.pageContext, fillOrigin);
+      const routedLogin = routeLoginCaptureByUsername(submittedLogin, candidates);
+      if (routedLogin.loginId) {
+        const comparison = await backgroundDesktopRpc("browser.login.password-changed", {
+          id: routedLogin.loginId,
+          password: routedLogin.password,
+        }) as { changed?: unknown };
+        if (typeof comparison.changed !== "boolean") throw new Error("Invalid password comparison response");
+        if (!comparison.changed) {
+          if (!capture.data.identity && !capture.data.card && !capture.data.secrets?.length && !capture.data.sshCredentials?.length) {
+            return { status: "unchanged", captureId: capture.captureId };
+          }
+          const { login: _unchangedLogin, ...remainingData } = capture.data;
+          capture = { ...capture, data: remainingData };
+        } else {
+          capture = { ...capture, data: { ...capture.data, login: routedLogin } };
+        }
+      } else {
+        capture = { ...capture, data: { ...capture.data, login: routedLogin } };
+      }
+    } catch (error) {
+      if (options.allowDeferredUnlock && isUnlockRequiredError(error)) {
+        deferredUnlock = true;
+      } else {
+        // A failed lookup is not evidence that the account is new. Stop here so
+        // the UI can report the verification failure instead of offering a
+        // misleading new-account save that could create a duplicate.
+        return { status: "account-check-failed", captureId: capture.captureId };
+      }
+    }
+  } else if (!deferredUnlock && submittedLogin?.loginId) {
+    const { loginId: _discardedLoginId, ...newLogin } = submittedLogin;
+    capture = { ...capture, data: { ...capture.data, login: newLogin } };
+  }
+  if (!deferredUnlock && capture.data.identity) {
+    try {
+      const plan = await planIdentityCapture(capture.data.identity);
+      if (plan.changed) capture = { ...capture, data: { ...capture.data, identity: plan.identity } };
+      else {
+        const { identity: _unchangedIdentity, ...remainingData } = capture.data;
+        capture = { ...capture, data: remainingData };
+      }
+    } catch (error) {
+      if (options.allowDeferredUnlock && isUnlockRequiredError(error)) {
+        deferredUnlock = true;
+      } else {
+        return { status: "save-check-failed", captureId: capture.captureId };
+      }
+    }
+  }
+  if (!deferredUnlock && capture.data.card) {
+    try {
+      const plannedCard = await planCardCapture(capture.data.card);
+      if (plannedCard) capture = { ...capture, data: { ...capture.data, card: plannedCard } };
+      else {
+        const { card: _unchangedCard, ...remainingData } = capture.data;
+        capture = { ...capture, data: remainingData };
+      }
+    } catch (error) {
+      if (options.allowDeferredUnlock && isUnlockRequiredError(error)) {
+        deferredUnlock = true;
+      } else {
+        return { status: "save-check-failed", captureId: capture.captureId };
+      }
+    }
+  }
+  if (!deferredUnlock && !capture.data.login && !capture.data.identity && !capture.data.card && !capture.data.secrets?.length && !capture.data.sshCredentials?.length) {
+    return { status: "unchanged", captureId: capture.captureId };
+  }
+  return { status: "ready", capture, deferredUnlock };
+}
+
 async function prepareSaveCapture(
   capture: SaveCapture,
   page: { tabId: number; topOrigin: string; fillOrigin: string; pageUrl: string; framePageUrl: string },
@@ -761,81 +873,18 @@ async function prepareSaveCapture(
     capture = { ...capture, data: { ...capture.data, login: { ...capture.data.login, username: staged.username } } };
   }
   stagedAccounts.delete(stagedKey);
-  let submittedLogin = capture.data.login;
-  let loginCandidates: Array<{ id: string; subtitle: string }> | null = null;
-  if (submittedLogin && !submittedLogin.username && !submittedLogin.loginId && capture.pageContext === "password-change") {
+  if (capture.data.login?.username) currentLoginAccounts.set(stagedKey, { username: capture.data.login.username, expiresAt: Date.now() + 5 * 60_000 });
+  const reconciled = await reconcileCaptureWithVault(capture, page.fillOrigin, { allowDeferredUnlock: true });
+  if (reconciled.status !== "ready") return reconciled;
+  capture = reconciled.capture;
+  let requiresUnlock = reconciled.deferredUnlock;
+  if (!requiresUnlock && !desktopUnlockedHint && !capture.data.login && !capture.data.identity && !capture.data.card) {
     try {
-      const defaultLoginId = await rememberedLoginSelection(page.fillOrigin);
-      if (!defaultLoginId) return { status: "account-check-failed" as const, captureId: capture.captureId };
-      loginCandidates = await loginCandidatesForCapture(submittedLogin, capture.pageUrl, capture.pageContext, page.fillOrigin);
-      const routedLogin = routeLoginCaptureByDefault(submittedLogin, loginCandidates, defaultLoginId);
-      if (!routedLogin.loginId) return { status: "account-check-failed" as const, captureId: capture.captureId };
-      submittedLogin = routedLogin;
-      capture = { ...capture, data: { ...capture.data, login: routedLogin } };
+      const vaultStatus = await backgroundDesktopRpc("vault.status") as { unlocked?: unknown };
+      if (vaultStatus?.unlocked !== true) requiresUnlock = true;
     } catch {
-      return { status: "account-check-failed" as const, captureId: capture.captureId };
+      // Leave requiresUnlock false; save phase will surface unavailable desktop if needed.
     }
-  }
-  if (submittedLogin?.username) currentLoginAccounts.set(stagedKey, { username: submittedLogin.username, expiresAt: Date.now() + 5 * 60_000 });
-  if (submittedLogin?.username) {
-    try {
-      const candidates = loginCandidates
-        ?? await loginCandidatesForCapture(submittedLogin, capture.pageUrl, capture.pageContext, page.fillOrigin);
-      const routedLogin = routeLoginCaptureByUsername(submittedLogin, candidates);
-      if (routedLogin.loginId) {
-        const comparison = await backgroundDesktopRpc("browser.login.password-changed", {
-          id: routedLogin.loginId,
-          password: routedLogin.password,
-        }) as { changed?: unknown };
-        if (typeof comparison.changed !== "boolean") throw new Error("Invalid password comparison response");
-        if (!comparison.changed) {
-          if (!capture.data.identity && !capture.data.card && !capture.data.secrets?.length && !capture.data.sshCredentials?.length) {
-            return { status: "unchanged" as const, captureId: capture.captureId };
-          }
-          const { login: _unchangedLogin, ...remainingData } = capture.data;
-          capture = { ...capture, data: remainingData };
-        } else {
-          capture = { ...capture, data: { ...capture.data, login: routedLogin } };
-        }
-      } else {
-        capture = { ...capture, data: { ...capture.data, login: routedLogin } };
-      }
-    } catch {
-      // A failed lookup is not evidence that the account is new.  Stop here so
-      // the UI can report the verification failure instead of offering a
-      // misleading new-account save that could create a duplicate.
-      return { status: "account-check-failed" as const, captureId: capture.captureId };
-    }
-  } else if (submittedLogin?.loginId) {
-    const { loginId: _discardedLoginId, ...newLogin } = submittedLogin;
-    capture = { ...capture, data: { ...capture.data, login: newLogin } };
-  }
-  if (capture.data.identity) {
-    try {
-      const plan = await planIdentityCapture(capture.data.identity);
-      if (plan.changed) capture = { ...capture, data: { ...capture.data, identity: plan.identity } };
-      else {
-        const { identity: _unchangedIdentity, ...remainingData } = capture.data;
-        capture = { ...capture, data: remainingData };
-      }
-    } catch {
-      return { status: "save-check-failed" as const, captureId: capture.captureId };
-    }
-  }
-  if (capture.data.card) {
-    try {
-      const plannedCard = await planCardCapture(capture.data.card);
-      if (plannedCard) capture = { ...capture, data: { ...capture.data, card: plannedCard } };
-      else {
-        const { card: _unchangedCard, ...remainingData } = capture.data;
-        capture = { ...capture, data: remainingData };
-      }
-    } catch {
-      return { status: "save-check-failed" as const, captureId: capture.captureId };
-    }
-  }
-  if (!capture.data.login && !capture.data.identity && !capture.data.card && !capture.data.secrets?.length && !capture.data.sshCredentials?.length) {
-    return { status: "unchanged" as const, captureId: capture.captureId };
   }
   const hostname = new URL(capture.pageUrl).hostname;
   const labels = [
@@ -871,10 +920,19 @@ async function prepareSaveCapture(
           ? "更新这些信息？"
           : actionValues.some((action) => action === "update") ? "保存并更新这些信息？" : "保存这些信息？";
   const expiresAt = Date.now() + SAVE_CAPTURE_DECISION_TIMEOUT_MS;
-  const prompt: SaveCaptureQueuedResponse = { status: "queued", captureId: capture.captureId, hostname, labels, update: captureUpdate, expiresAt, actions };
+  const prompt: SaveCaptureQueuedResponse = {
+    status: "queued",
+    captureId: capture.captureId,
+    hostname,
+    labels,
+    update: captureUpdate,
+    ...(requiresUnlock ? { requiresUnlock: true } : {}),
+    expiresAt,
+    actions,
+  };
   discardSaveCapture(capture.captureId);
   const timer = setTimeout(() => discardSaveCapture(capture.captureId), SAVE_CAPTURE_DECISION_TIMEOUT_MS);
-  pendingCredentialCaptures.set(capture.captureId, { capture, tabId: page.tabId, fillOrigin: page.fillOrigin, expiresAt, timer, prompt });
+  pendingCredentialCaptures.set(capture.captureId, { capture, tabId: page.tabId, fillOrigin: page.fillOrigin, expiresAt, timer, prompt, requiresUnlock });
   void setSaveCaptureBadge(page.tabId, true);
   if (options.notify !== false) {
     // Create the independent extension window before awaiting optional OS
@@ -886,7 +944,9 @@ async function prepareSaveCapture(
         type: "basic",
         iconUrl: browser.runtime.getURL("/icon.svg"),
         title: promptTitle,
-        message: "请在 10 秒内确认是否保存；未确认不会写入保险库。",
+        message: requiresUnlock
+          ? "已锁定：请在 10 秒内点击保存并解锁 VaultMesh；未确认不会写入。"
+          : "请在 10 秒内确认是否保存；未确认不会写入保险库。",
         buttons: [{ title: actionValues.every((action) => action === "update") ? "更新" : actionValues.some((action) => action === "update") ? "确认" : "保存" }, { title: "忽略" }],
         priority: 2,
       }).catch(() => undefined);
@@ -1062,9 +1122,52 @@ async function performSaveCapture(captureId: string, options: { notify?: boolean
     discardSaveCapture(captureId);
     return { status: "expired" as const };
   }
-  const { capture } = pending;
+  // Pause the decision expiry timer as soon as the user confirms Save so
+  // waiting for the desktop unlock window does not prematurely discard data.
+  clearTimeout(pending.timer);
+  let capture = pending.capture;
+  let needsUnlock = Boolean(pending.requiresUnlock);
   let savingLabel = "识别到的信息";
   try {
+    if (!needsUnlock) {
+      const status = await backgroundDesktopRpc("vault.status") as { unlocked?: unknown };
+      if (status?.unlocked !== true) needsUnlock = true;
+    }
+    if (needsUnlock) {
+      const unlockOutcome = await (activeRequestBrowserUnlock
+        ? activeRequestBrowserUnlock()
+        : runBrowserUnlock(async () => {}));
+      if (unlockOutcome.status !== "unlocked") {
+        if (options.notify !== false) {
+          await browser.notifications.create({ type: "basic", iconUrl: browser.runtime.getURL("/icon.svg"), title: "VaultMesh 未保存", message: `${unlockOutcome.errorMessage} 待保存信息已从扩展内存清除。` }).catch(() => undefined);
+        }
+        return {
+          status: "failed" as const,
+          failedItem: savingLabel.slice(0, 64),
+          errorCode: unlockOutcome.status === "cancelled" ? "unlock-cancelled" : "desktop-unavailable",
+          errorMessage: unlockOutcome.errorMessage.slice(0, 256),
+        };
+      }
+      const reconciled = await reconcileCaptureWithVault(capture, pending.fillOrigin, { allowDeferredUnlock: false });
+      if (reconciled.status === "unchanged") {
+        if (options.notify !== false) {
+          await browser.notifications.create({ type: "basic", iconUrl: browser.runtime.getURL("/icon.svg"), title: "VaultMesh 无需重复保存", message: "保险库中已有相同信息。" }).catch(() => undefined);
+        }
+        return { status: "unchanged" as const };
+      }
+      if (reconciled.status !== "ready") {
+        if (options.notify !== false) {
+          await browser.notifications.create({ type: "basic", iconUrl: browser.runtime.getURL("/icon.svg"), title: "VaultMesh 保存失败", message: "无法核对保险库中的已有项目；待保存信息已从扩展内存清除。" }).catch(() => undefined);
+        }
+        return {
+          status: "failed" as const,
+          failedItem: savingLabel.slice(0, 64),
+          errorCode: reconciled.status,
+          errorMessage: "无法核对保险库中的已有项目，本次未写入。",
+        };
+      }
+      capture = reconciled.capture;
+    }
     const saved: string[] = [];
     if (capture.data.login) { savingLabel = "登录信息"; await saveLoginCapture(capture.data.login, capture.pageUrl); saved.push(capture.data.login.loginId ? "登录信息（已更新）" : "登录信息"); }
     if (capture.data.identity) {
