@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { ContentMessageSchema, DiscoveryFrameResponseSchema, DiscoveryFrameSchema, FillRequestSchema, PageInformationDetectionResponseSchema, PopupMessageSchema, SaveCaptureDecisionResponseSchema, SaveCapturePendingResponseSchema, SaveCaptureReadyMessageSchema, TotpQrScanResponseSchema } from "./protocol";
+import { ContentMessageSchema, DiscoveryFrameResponseSchema, DiscoveryFrameSchema, FillRequestSchema, PageInformationDetectionResponseSchema, PopupMessageSchema, SaveCaptureDecisionResponseSchema, SaveCaptureDismissMessageSchema, SaveCapturePendingResponseSchema, SaveCaptureReadyMessageSchema, TotpQrScanResponseSchema } from "./protocol";
 
 describe("browser form discovery protocol", () => {
   it("accepts a content-script response before the background attaches frameId", () => {
@@ -53,8 +53,8 @@ describe("browser form discovery protocol", () => {
     expect(PopupMessageSchema.safeParse({ kind: "vaultmesh.fill-confirmation.get" }).success).toBe(true);
     expect(PopupMessageSchema.safeParse({ kind: "vaultmesh.save-capture-popup.get" }).success).toBe(true);
     expect(PopupMessageSchema.safeParse({ kind: "vaultmesh.save-capture-popup.decision", captureId: crypto.randomUUID(), decision: "save" }).success).toBe(true);
-    expect(PopupMessageSchema.safeParse({ kind: "vaultmesh.save-capture-window.get" }).success).toBe(true);
-    expect(PopupMessageSchema.safeParse({ kind: "vaultmesh.save-capture-window.decision", decision: "ignore" }).success).toBe(true);
+    expect(PopupMessageSchema.safeParse({ kind: "vaultmesh.save-capture-window.get" }).success).toBe(false);
+    expect(PopupMessageSchema.safeParse({ kind: "vaultmesh.save-capture-window.decision", decision: "ignore" }).success).toBe(false);
     expect(PopupMessageSchema.safeParse({ kind: "vaultmesh.security-policy.updated" }).success).toBe(true);
     expect(PopupMessageSchema.safeParse({ kind: "vaultmesh.fill-confirmation.cancel", fillConfirmationToken }).success).toBe(true);
     expect(PopupMessageSchema.safeParse({ kind: "vaultmesh.start-fill", selectedItem: card, masterPassword: "master-password", fillConfirmationToken }).success).toBe(true);
@@ -102,6 +102,8 @@ describe("browser form discovery protocol", () => {
     const captureId = crypto.randomUUID();
     const prompt = { status: "queued", captureId, hostname: "example.test", labels: ["登录信息"], update: false, expiresAt: Date.now() + 10_000, actions: { login: "new" } };
     expect(PopupMessageSchema.safeParse({ kind: "vaultmesh.save-capture-pending" }).success).toBe(true);
+    expect(PopupMessageSchema.safeParse({ kind: "vaultmesh.save-capture-pending", visible: true }).success).toBe(true);
+    expect(SaveCaptureDismissMessageSchema.safeParse({ kind: "vaultmesh.save-capture-dismiss", captureId, force: true }).success).toBe(true);
     expect(SaveCapturePendingResponseSchema.safeParse(prompt).success).toBe(true);
     expect(SaveCapturePendingResponseSchema.parse({ ...prompt, password: "must-not-cross" })).not.toHaveProperty("password");
     expect(SaveCapturePendingResponseSchema.safeParse({ status: "preparing", captureId: prompt.captureId }).success).toBe(true);

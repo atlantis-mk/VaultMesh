@@ -104,7 +104,7 @@ afterEach(() => {
   vi.restoreAllMocks();
   vi.useRealTimers();
   document.body.innerHTML = "";
-  for (const host of document.querySelectorAll("[data-vaultmesh-autofill],[data-vaultmesh-autofill-trigger],[data-vaultmesh-save-prompt]")) host.remove();
+  for (const host of document.querySelectorAll("[data-vaultmesh-autofill],[data-vaultmesh-autofill-trigger]")) host.remove();
 });
 
 describe("CT-AUTOFILL-001 content script discovery cost", () => {

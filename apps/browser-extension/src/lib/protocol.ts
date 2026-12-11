@@ -280,8 +280,6 @@ export const PopupMessageSchema = z.discriminatedUnion("kind", [
     captureId: z.string().uuid(),
     decision: z.enum(["save", "ignore"]),
   }),
-  z.object({ kind: z.literal("vaultmesh.save-capture-window.get") }),
-  z.object({ kind: z.literal("vaultmesh.save-capture-window.decision"), decision: z.enum(["save", "ignore"]) }),
   z.object({
     kind: z.literal("vaultmesh.start-fill"),
     selectedItem: selectedItemSchema.optional(),
@@ -335,7 +333,7 @@ export const PopupMessageSchema = z.discriminatedUnion("kind", [
     replaceExistingAccount: z.boolean().optional(),
     target: AutofillTargetSchema.optional(),
   }),
-  z.object({ kind: z.literal("vaultmesh.save-capture-pending") }),
+  z.object({ kind: z.literal("vaultmesh.save-capture-pending"), visible: z.boolean().optional() }),
   z.object({
     kind: z.literal("vaultmesh.save-capture-decision"),
     captureId: z.string().uuid(),
@@ -383,6 +381,12 @@ export const SaveCapturePendingResponseSchema = z.union([
 export const SaveCaptureReadyMessageSchema = z.object({
   kind: z.literal("vaultmesh.save-capture-ready"),
   prompt: SaveCaptureQueuedResponseSchema,
+});
+
+export const SaveCaptureDismissMessageSchema = z.object({
+  kind: z.literal("vaultmesh.save-capture-dismiss"),
+  captureId: z.string().uuid().optional(),
+  force: z.boolean().optional(),
 });
 
 export const SaveCaptureDecisionResponseSchema = z.object({

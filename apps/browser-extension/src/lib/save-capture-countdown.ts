@@ -1,4 +1,5 @@
 export const SAVE_CAPTURE_DECISION_TIMEOUT_MS = 10_000;
+export const SAVE_CAPTURE_HARD_TIMEOUT_MS = 25_000;
 
 export type SaveCaptureCountdown = {
   remainingMs: number;
