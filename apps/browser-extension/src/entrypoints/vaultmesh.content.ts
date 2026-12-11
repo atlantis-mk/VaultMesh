@@ -2,7 +2,7 @@ import { applyAssignments, discardFieldHandles, discoverFields, documentHttpOrig
 import { startAutofillPage } from "@/lib/autofill-page";
 import { createContentScriptMessageSender, registerContentScriptMessageListener } from "@/lib/content-script-messaging";
 import { detectPageInformationWithQr, scanTotpQrCodes } from "@/lib/page-information-capture";
-import { ContentMessageSchema, SaveCaptureReadyMessageSchema, type AutofillTarget, type ContentMessage } from "@/lib/protocol";
+import { ContentMessageSchema, SaveCaptureDismissMessageSchema, SaveCaptureReadyMessageSchema, type AutofillTarget, type ContentMessage } from "@/lib/protocol";
 import { createUuid } from "@/lib/uuid";
 import { AutofillTargets } from "@/lib/autofill-targets";
 
@@ -51,11 +51,31 @@ export default defineContentScript({
     window.addEventListener("hashchange", checkDocument);
     window.addEventListener("pagehide", onPageHide);
 
-    const onMessage = (message: unknown) => {
+    const isTopFrame = (() => {
+      try {
+        return window === window.top;
+      } catch {
+        return false;
+      }
+    })();
+
+    const onMessage = (message: unknown, sender?: { id?: string; tab?: unknown }) => {
       checkDocument();
+      const isFromBackground = sender?.id === browser.runtime.id && sender?.tab === undefined;
       const readyPrompt = SaveCaptureReadyMessageSchema.safeParse(message);
       if (readyPrompt.success) {
-        return { status: autofillPage.showPendingCapture(readyPrompt.data.prompt) ? "shown" as const : "ignored" as const };
+        if (!isTopFrame || !isFromBackground) return undefined;
+        if (document.visibilityState !== "visible") {
+          return Promise.resolve({ status: "hidden" as const, visible: false });
+        }
+        const shown = autofillPage.showPendingCapture(readyPrompt.data.prompt);
+        return Promise.resolve({ status: shown ? "shown" as const : "ignored" as const, visible: true });
+      }
+      const dismissPrompt = SaveCaptureDismissMessageSchema.safeParse(message);
+      if (dismissPrompt.success) {
+        if (!isTopFrame || !isFromBackground) return undefined;
+        autofillPage.dismissPendingCapture(dismissPrompt.data.captureId, dismissPrompt.data.force === true);
+        return Promise.resolve({ status: "dismissed" as const });
       }
       const parsed = ContentMessageSchema.safeParse(message);
       if (!parsed.success) {

@@ -271,6 +271,7 @@ export function PopupApp({ initialWorkspace = null }: { initialWorkspace?: Initi
   }, [desktopState]);
 
   useEffect(() => {
+    if (saveCaptureBusy) return;
     let active = true;
     const refresh = async () => {
       const response = SaveCapturePendingResponseSchema.safeParse(
@@ -281,13 +282,13 @@ export function PopupApp({ initialWorkspace = null }: { initialWorkspace?: Initi
         const prompt = response.data;
         setSaveCapturePrompt((current) => current?.captureId === prompt.captureId && current.expiresAt === prompt.expiresAt ? current : prompt);
       } else if (response.data.status === "none") {
-        setSaveCapturePrompt((current) => current && current.expiresAt <= Date.now() ? null : current);
+        setSaveCapturePrompt(null);
       }
     };
     void refresh();
     const timer = setInterval(refresh, 500);
     return () => { active = false; clearInterval(timer); };
-  }, []);
+  }, [saveCaptureBusy]);
 
   useEffect(() => {
     if (!saveCapturePrompt) {
@@ -295,11 +296,16 @@ export function PopupApp({ initialWorkspace = null }: { initialWorkspace?: Initi
       return;
     }
     if (saveCaptureBusy) return;
-    const updateCountdown = () => setSaveCaptureClock(saveCaptureCountdown(saveCapturePrompt.expiresAt));
+    const updateCountdown = () => {
+      const next = saveCaptureCountdown(saveCapturePrompt.expiresAt);
+      setSaveCaptureClock(next);
+      if (next.remainingMs <= 0) {
+        setSaveCapturePrompt(null);
+      }
+    };
     updateCountdown();
     const countdown = setInterval(updateCountdown, 100);
-    const timeout = setTimeout(() => void decideSaveCapture("ignore"), Math.max(0, saveCapturePrompt.expiresAt - Date.now()));
-    return () => { clearInterval(countdown); clearTimeout(timeout); };
+    return () => clearInterval(countdown);
   }, [saveCapturePrompt?.captureId, saveCapturePrompt?.expiresAt, saveCaptureBusy]);
 
   useEffect(() => {

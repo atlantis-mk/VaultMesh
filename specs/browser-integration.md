@@ -152,7 +152,9 @@ Capture 与生成填充必须复用局部表单归属，包含 `form=` 关联控
 
 原生 `form.submit()` 绕过 submit 事件时可以观察 formdata，但只能从关联 DOM 表单提取支持的候选，不得序列化任意 FormData 项；脚本构造 FormData 也可能产生该事件，因此仍不得推断登录成功。Enter 观察必须排除 IME、已取消事件、打开的候选菜单、OTP 和无效表单；input 型保存按钮必须按其 value 判定动作。多个新密码/确认字段存在空值或不一致时必须拒绝密码候选。
 
-同一 capture 从 popup、通知和独立确认窗口并发确认时必须共享一次正在进行的保存；完成或失败后清除该请求引用。过期、已消费或已取消的 capture 不得重新执行 mutation。
+同一 capture 从 popup、通知和页内确认面板并发确认时必须共享一次正在进行的保存；完成或失败后清除该请求引用。过期、已消费或已取消的 capture 不得重新执行 mutation。
+
+保存确认 UI 统一在提交所在 tab 的顶层 frame（`frameId: 0`）以 Closed Shadow DOM 悬浮面板渲染，不得调用 `browser.windows.create` 打开独立确认窗口；工具栏角标、popup 与系统通知作为不可注入页面（如 `chrome://`、PDF）或元素全屏场景的兜底入口（Firefox 目标省略不支持的通知 `buttons`）。Background 独占捕获明文与两段式生命周期（入队硬上限 25 秒；首次在可见顶层页或 popup 展示后开启 10 秒展示倒计时且不超过硬上限），页面定时器仅更新进度条与本地收起，不得发送合成 `ignore`。宿主节点禁止在轻 DOM 暴露 `dataset` 元数据，须通过内存集合从 discovery/observer 跳过；禁止自动聚焦保存按钮，保存激活须校验 `event.isTrusted`、500ms 连续未篡改停留、可见性/几何完整性及命中测试（兼容指针与键盘触发）。同 tab 表单提交、服务端/客户端重定向、未展示前跨源 `link` 跳转及同文档 SPA 路由保留确认；`forward_back`、`from_address_bar`、明确新导航及已展示后的跨源导航必须清理；保存/解锁进行中免疫导航与忽略清理；锁定、撤销或 native host 断连强制清空并关闭面板（OAuth 自闭弹窗按 `tabs.onRemoved` 清理）。
 
 当浏览器会话处于锁定状态且页面提交捕获到可保存数据时，扩展可以在内存中暂存该次捕获并正常展示 Save/Ignore 保存提示（含 `requiresUnlock` 标识），不得因尚未解锁而在入队前直接报错禁用保存按钮；用户点击保存后，必须暂停超时自动忽略计时并通过 `browser.unlock.request` 唤起桌面统一解锁窗口，解锁完成后再执行完整已有项目核对与去重路由后写入（相同内容返回 `unchanged` 不重复创建；解锁取消、超时、断连或核对失败必须 fail closed 并清除内存捕获数据）。
 

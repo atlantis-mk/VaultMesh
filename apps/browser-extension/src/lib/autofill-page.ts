@@ -1,6 +1,6 @@
 import { openDeviceAssist } from "@/lib/device-assist-overlay";
 import { deviceAssistKindForControl } from "@/lib/form-discovery";
-import { VAULTMESH_UI_SELECTOR, accessibleShadowRoot, analyzeControlSemantics, credentialFieldRole, discoverFields, classifyControl, formControls, semanticCluster, hasLoginFields, isEmailAccountControl, isNewPasswordControl, loginFormSignature, passwordFieldGroup, selectAutofillPageContext, shouldPreserveExistingLoginAccount, withFieldDiscoveryCache } from "@/lib/form-discovery";
+import { accessibleShadowRoot, analyzeControlSemantics, credentialFieldRole, discoverFields, classifyControl, formControls, isOwnedUiNode, semanticCluster, hasLoginFields, isEmailAccountControl, isNewPasswordControl, loginFormSignature, passwordFieldGroup, selectAutofillPageContext, shouldPreserveExistingLoginAccount, withFieldDiscoveryCache } from "@/lib/form-discovery";
 import { InlineAutofillMenu } from "@/lib/inline-autofill";
 import { InlineAutofillTrigger } from "@/lib/inline-autofill-trigger";
 import { fillResultStatus, filterCandidatesByTypedUsername, inlineFillFailureMessage } from "@/lib/autofill-selection";
@@ -24,8 +24,25 @@ type DocumentIdSource = string | (() => string);
 const DISCOVERY_TARGET_SELECTOR = 'input,textarea,select,[contenteditable]:not([contenteditable="false"]),form,[role="form"]';
 const DISCOVERY_TEXT_SELECTOR = 'label,legend,button,[role="button"],[role="heading"],h1,h2,h3,h4,form,[role="form"]';
 
-function ownedUiNode(node: Node | null | undefined): boolean {
-  return node instanceof Element && (node.matches(VAULTMESH_UI_SELECTOR) || node.closest(VAULTMESH_UI_SELECTOR) !== null);
+type SavePromptController = Pick<
+  SaveCapturePrompt,
+  "visible" | "captureId" | "title" | "queueFailure" | "showPreparing" | "show" | "showQueueFailure" | "dismiss" | "hide" | "choose" | "destroy"
+>;
+
+function createInertSavePrompt(): SavePromptController {
+  return {
+    get visible() { return false; },
+    get captureId() { return null; },
+    get title() { return ""; },
+    get queueFailure() { return null; },
+    showPreparing() {},
+    show() {},
+    showQueueFailure() {},
+    dismiss() {},
+    hide() {},
+    async choose() {},
+    destroy() {},
+  };
 }
 
 function holdsDiscoverableFields(element: Element): boolean {
@@ -45,18 +62,18 @@ function mayCarryNewFields(element: Element): boolean {
 }
 
 function mutationNeedsRescan(record: MutationRecord): boolean {
-  if (ownedUiNode(record.target)) return false;
+  if (isOwnedUiNode(record.target)) return false;
   if (record.type === "childList") {
     // Bare text only matters where discovery reads text (labels, headings,
     // submit controls); arbitrary counter/chat text is not field semantics.
     const textRelevant = record.target instanceof Element && record.target.matches(DISCOVERY_TEXT_SELECTOR);
     for (const node of record.addedNodes) {
-      if (ownedUiNode(node)) continue;
+      if (isOwnedUiNode(node)) continue;
       if (node instanceof Element && mayCarryNewFields(node)) return true;
       if (node.nodeType === Node.TEXT_NODE && textRelevant) return true;
     }
     for (const node of record.removedNodes) {
-      if (ownedUiNode(node)) continue;
+      if (isOwnedUiNode(node)) continue;
       // Removal cannot introduce fields, so it needs no shadow-root probe.
       if (node instanceof Element && (holdsDiscoverableFields(node) || node.localName.includes("-"))) return true;
       if (node.nodeType === Node.TEXT_NODE && textRelevant) return true;
@@ -71,6 +88,13 @@ function mutationNeedsRescan(record: MutationRecord): boolean {
 
 export function startAutofillPage(document: Document, documentId: DocumentIdSource, sendMessage: SendMessage, captureTarget?: (target: HTMLElement) => AutofillTarget | undefined) {
   const currentDocumentId = typeof documentId === "function" ? documentId : () => documentId;
+  const isTopFrame = (() => {
+    try {
+      return (document.defaultView?.top ?? document.defaultView) === document.defaultView;
+    } catch {
+      return false;
+    }
+  })();
   let disposed = false;
   let closeAssist: (() => void) | undefined;
   let revalidateTimer: ReturnType<typeof setTimeout> | null = null;
@@ -96,6 +120,15 @@ export function startAutofillPage(document: Document, documentId: DocumentIdSour
   let generatedCapture: { root: ParentNode; pageContext: "signup" | "password-change" | "password-reset"; loginId?: string } | null = null;
   let lastCapture: { signature: string; sentAt: number } | null = null;
   let activeCaptureId: string | null = null;
+  let captureSeq = 0;
+  const handledCaptureIds = new Set<string>();
+  const markCaptureHandled = (captureId: string) => {
+    handledCaptureIds.add(captureId);
+    if (handledCaptureIds.size > 32) {
+      const oldest = handledCaptureIds.values().next().value;
+      if (oldest !== undefined) handledCaptureIds.delete(oldest);
+    }
+  };
   type FilledFormState = { loginId?: string; identityId?: string; cardId?: string; loginEdited: boolean; identityEdited: boolean; cardEdited: boolean };
   const filledFormStates = new WeakMap<ParentNode, FilledFormState>();
   // Keystrokes must never run discovery. Controls the extension filled are
@@ -157,29 +190,31 @@ export function startAutofillPage(document: Document, documentId: DocumentIdSour
     }
     void openCandidates(target);
   });
-  const savePrompt = new SaveCapturePrompt(document, async (captureId, decision) => {
-    const response = SaveCaptureDecisionResponseSchema.safeParse(await sendMessage({
-      kind: "vaultmesh.save-capture-decision",
-      captureId,
-      decision,
-    }).catch(() => null));
-    const result = response.success ? response.data : { status: "failed" as const };
-    const kinds = pendingCaptureKinds.get(captureId);
-    pendingCaptureKinds.delete(captureId);
-    if (activeCaptureId === captureId) activeCaptureId = null;
-    if ((result.status === "saved" || result.status === "unchanged") && kinds) {
-      if (kinds.state) {
-        if (kinds.login) kinds.state.loginEdited = false;
-        if (kinds.identity) kinds.state.identityEdited = false;
-        if (kinds.card) kinds.state.cardEdited = false;
-      }
-    } else {
-      // Ignoring, timing out, or failing must allow the same user-edited data
-      // to be offered again on the next real submission.
-      lastCapture = null;
-    }
-    return result;
-  });
+  const savePrompt: SavePromptController = isTopFrame
+    ? new SaveCapturePrompt(document, async (captureId, decision) => {
+        const response = SaveCaptureDecisionResponseSchema.safeParse(await sendMessage({
+          kind: "vaultmesh.save-capture-decision",
+          captureId,
+          decision,
+        }).catch(() => null));
+        const result = response.success ? response.data : { status: "failed" as const };
+        const kinds = pendingCaptureKinds.get(captureId);
+        pendingCaptureKinds.delete(captureId);
+        if (activeCaptureId === captureId) activeCaptureId = null;
+        if ((result.status === "saved" || result.status === "unchanged") && kinds) {
+          if (kinds.state) {
+            if (kinds.login) kinds.state.loginEdited = false;
+            if (kinds.identity) kinds.state.identityEdited = false;
+            if (kinds.card) kinds.state.cardEdited = false;
+          }
+        } else {
+          // Ignoring, timing out, or failing must allow the same user-edited data
+          // to be offered again on the next real submission.
+          lastCapture = null;
+        }
+        return result;
+      })
+    : createInertSavePrompt();
 
   async function selectCandidate(candidate: AutofillCandidate, target: HTMLElement) {
     if (classifyControl(target) !== candidate.kind) return;
@@ -309,29 +344,45 @@ export function startAutofillPage(document: Document, documentId: DocumentIdSour
 
   async function resumePendingCapture() {
     pendingCaptureResumeTimer = null;
-    if (disposed || activeCaptureId || savePrompt.visible) return;
+    if (disposed || !isTopFrame) return;
+    if (activeCaptureId && pendingCaptureKinds.has(activeCaptureId)) return;
+    if (document.visibilityState !== "visible") return;
     pendingCaptureResumeAttempts += 1;
     const response = SaveCapturePendingResponseSchema.safeParse(
-      await sendMessage({ kind: "vaultmesh.save-capture-pending" }).catch(() => null),
+      await sendMessage({ kind: "vaultmesh.save-capture-pending", visible: true }).catch(() => null),
     );
-    if (disposed || activeCaptureId || savePrompt.visible) return;
+    if (disposed) return;
+    if (activeCaptureId && pendingCaptureKinds.has(activeCaptureId)) return;
     if (response.success && response.data.status === "queued") {
       showPendingCapture(response.data);
       return;
     }
     if (response.success && response.data.status === "preparing" && pendingCaptureResumeAttempts < 240) {
       pendingCaptureResumeTimer = setTimeout(() => void resumePendingCapture(), 500);
-    } else if (response.success && response.data.status === "none" && pendingCaptureResumeAttempts < 3) {
+    } else if (response.success && response.data.status === "none" && !savePrompt.visible && pendingCaptureResumeAttempts < 3) {
       pendingCaptureResumeTimer = setTimeout(() => void resumePendingCapture(), pendingCaptureResumeAttempts * 250);
     }
   }
 
   function showPendingCapture(details: import("@/lib/protocol").SaveCaptureQueuedResponse) {
-    if (disposed || activeCaptureId && activeCaptureId !== details.captureId) return false;
+    if (disposed || !isTopFrame) return false;
+    if (activeCaptureId && activeCaptureId !== details.captureId) return false;
+    markCaptureHandled(details.captureId);
     if (activeCaptureId === details.captureId) activeCaptureId = null;
-    pendingCaptureKinds.delete(details.captureId);
-    savePrompt.hide();
+    savePrompt.show(details);
     return true;
+  }
+
+  function dismissPendingCapture(captureId?: string, force = false) {
+    if (!isTopFrame) return;
+    if (captureId) {
+      markCaptureHandled(captureId);
+      if (force) {
+        pendingCaptureKinds.delete(captureId);
+        if (activeCaptureId === captureId) activeCaptureId = null;
+      }
+    }
+    savePrompt.dismiss(captureId, force);
   }
 
   async function refreshAvailability() {
@@ -455,13 +506,13 @@ export function startAutofillPage(document: Document, documentId: DocumentIdSour
     if (disposed) return;
     let revalidate = false;
     for (const record of records) {
-      if (ownedUiNode(record.target)) continue;
+      if (isOwnedUiNode(record.target)) continue;
       const target = trigger.target;
       if (target && ((record.type === "attributes" && composedContains(record.target, target)) || [...record.removedNodes].some((node) => composedContains(node, target)))) revalidate = true;
       // Root observation is independent of field relevance. Plain wrappers may
       // contain nested custom hosts whose submit events are not composed.
       if (record.type === "childList") for (const node of record.addedNodes) {
-        if (!(node instanceof Element) || ownedUiNode(node)) continue;
+        if (!(node instanceof Element) || isOwnedUiNode(node)) continue;
         observeOpenRoots(node);
         if (mayCarryNewFields(node)) schedulePageDiscovery(localDiscoveryScope(node));
       }
@@ -494,7 +545,7 @@ export function startAutofillPage(document: Document, documentId: DocumentIdSour
     for (let index = 0; index < roots.length; index += 1) {
       const current = roots[index]!;
       if (current instanceof Element) {
-        if (current.matches(VAULTMESH_UI_SELECTOR)) continue;
+        if (isOwnedUiNode(current)) continue;
         const ownRoot = accessibleShadowRoot(current);
         if (ownRoot) roots.push(ownRoot);
         else shadowHosts.watch(current);
@@ -526,7 +577,7 @@ export function startAutofillPage(document: Document, documentId: DocumentIdSour
         }
       }
       for (const element of current.querySelectorAll<HTMLElement>("*")) {
-        if (element.matches(VAULTMESH_UI_SELECTOR)) continue;
+        if (isOwnedUiNode(element)) continue;
         const shadowRoot = accessibleShadowRoot(element);
         if (shadowRoot) roots.push(shadowRoot);
         else shadowHosts.watch(element);
@@ -754,10 +805,11 @@ export function startAutofillPage(document: Document, documentId: DocumentIdSour
   };
   const invalidatePageContext = () => {
     if (disposed) return;
-    clearPageScopedState();
+    clearPageScopedState({ preserveSavePrompt: true });
     observeOpenRoots(document);
     reportPageDiscovery();
     void refreshAvailability();
+    if (isTopFrame) void resumePendingCapture();
   };
   const captureSubmission = (root: ParentNode) => {
     if (disposed) return;
@@ -797,9 +849,14 @@ export function startAutofillPage(document: Document, documentId: DocumentIdSour
     lastCapture = { signature, sentAt: Date.now() };
     if (generated) generatedCapture = null;
     const captureId = createUuid();
-    const supersededCaptureId = activeCaptureId;
-    activeCaptureId = captureId;
     const captureRequest = sendMessage({ kind: "vaultmesh.save-capture", captureId, pageUrl, pageContext, data });
+    if (!isTopFrame) {
+      void captureRequest.catch(() => undefined);
+      return;
+    }
+    const supersededCaptureId = activeCaptureId;
+    const mySeq = ++captureSeq;
+    activeCaptureId = captureId;
     if (supersededCaptureId) {
       pendingCaptureKinds.delete(supersededCaptureId);
       void sendMessage({
@@ -817,28 +874,29 @@ export function startAutofillPage(document: Document, documentId: DocumentIdSour
       .then((response) => {
         const queued = SaveCaptureQueuedResponseSchema.safeParse(response);
         if (disposed) return;
-        if (activeCaptureId !== captureId) {
+        if (mySeq !== captureSeq) {
           if (queued.success) {
             void sendMessage({ kind: "vaultmesh.save-capture-decision", captureId, decision: "ignore" }).catch(() => undefined);
           }
           return;
         }
+        if (handledCaptureIds.has(captureId)) return;
         if (queued.success && queued.data.captureId === captureId) showPendingCapture(queued.data);
-        else if (isResponseStatus(response, "unchanged")) {
+        else if (isResponseStatus(response, "unchanged") || isResponseStatus(response, "discarded")) {
           const unchanged = pendingCaptureKinds.get(captureId);
-          if (unchanged?.state) {
+          if (isResponseStatus(response, "unchanged") && unchanged?.state) {
             if (unchanged.login) unchanged.state.loginEdited = false;
             if (unchanged.identity) unchanged.state.identityEdited = false;
             if (unchanged.card) unchanged.state.cardEdited = false;
           }
           pendingCaptureKinds.delete(captureId);
-          activeCaptureId = null;
+          if (activeCaptureId === captureId) activeCaptureId = null;
           savePrompt.hide();
         }
         else {
           pendingCaptureKinds.delete(captureId);
           lastCapture = null;
-          activeCaptureId = null;
+          if (activeCaptureId === captureId) activeCaptureId = null;
           if (isResponseStatus(response, "queued")) savePrompt.showQueueFailure(captureId, "background-outdated");
           else if (isResponseStatus(response, "account-check-failed")) savePrompt.showQueueFailure(captureId, "account-check-failed");
           else if (isResponseStatus(response, "save-check-failed")) savePrompt.showQueueFailure(captureId, "save-check-failed");
@@ -847,10 +905,10 @@ export function startAutofillPage(document: Document, documentId: DocumentIdSour
         }
       })
       .catch(() => {
-        if (activeCaptureId !== captureId) return;
+        if (mySeq !== captureSeq || handledCaptureIds.has(captureId)) return;
         pendingCaptureKinds.delete(captureId);
         lastCapture = null;
-        activeCaptureId = null;
+        if (activeCaptureId === captureId) activeCaptureId = null;
         savePrompt.showQueueFailure(captureId, "background-unavailable");
       });
   };
@@ -957,6 +1015,7 @@ export function startAutofillPage(document: Document, documentId: DocumentIdSour
     else {
       reportPageDiscovery();
       void refreshAvailability();
+      if (isTopFrame) void resumePendingCapture();
     }
   };
   document.addEventListener("focusin", onFocusIn, true);
@@ -1010,9 +1069,10 @@ export function startAutofillPage(document: Document, documentId: DocumentIdSour
     menu.destroy();
     trigger.destroy();
     savePrompt.destroy();
+    handledCaptureIds.clear();
   }
 
-  function clearPageScopedState() {
+  function clearPageScopedState(options: { preserveSavePrompt?: boolean } = {}) {
     generatedCapture = null;
     lastCapture = null;
     activeLoginAccountSession = null;
@@ -1034,7 +1094,9 @@ export function startAutofillPage(document: Document, documentId: DocumentIdSour
     pendingCaptureResumeTimer = null;
     menu.hide();
     trigger.hide();
-    savePrompt.hide();
+    if (!options.preserveSavePrompt) {
+      savePrompt.hide();
+    }
   }
 
   function recordFilledItem(item: { kind: string; id: string }, controls: Iterable<Element> = []) {
@@ -1089,7 +1151,7 @@ export function startAutofillPage(document: Document, documentId: DocumentIdSour
     }
   }
 
-  return { dispose, menu, trigger, savePrompt, scan: reportPageDiscovery, invalidatePageContext, refreshOtpCandidates, recordFilledItem, completePasswordChange, recordEditedItem, showPendingCapture };
+  return { dispose, menu, trigger, savePrompt, scan: reportPageDiscovery, invalidatePageContext, refreshOtpCandidates, recordFilledItem, completePasswordChange, recordEditedItem, showPendingCapture, dismissPendingCapture };
 }
 
 function segmentedOtpAnchor(target: HTMLElement) {

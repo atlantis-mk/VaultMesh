@@ -20,10 +20,8 @@ import {
 } from "@/lib/desktop-rpc";
 import { persistentNativeConnection } from "@/lib/native-connection";
 import { AutofillAttemptRegistry } from "@/lib/autofill-attempts";
-import { presentBrowserSaveConfirmation } from "@/lib/browser-save-confirmation";
-import { SAVE_CAPTURE_DECISION_TIMEOUT_MS } from "@/lib/save-capture-countdown";
+import { SAVE_CAPTURE_DECISION_TIMEOUT_MS, SAVE_CAPTURE_HARD_TIMEOUT_MS } from "@/lib/save-capture-countdown";
 import { runCaptureSaveOnce } from "@/lib/capture-save-gate";
-import { SAVE_CONFIRMATION_WINDOW_HEIGHT, SAVE_CONFIRMATION_WINDOW_WIDTH, saveConfirmationWindowPosition } from "@/lib/save-confirmation-window";
 import { rememberedLoginSelection, rememberLoginSelection } from "@/lib/autofill-preferences";
 import { chooseAutomaticLogin, fieldsForLoginSelection, rankLoginCandidates, shouldQueueFillConfirmation, shouldReplaceExistingFields, shouldWaitForLoginPair } from "@/lib/autofill-selection";
 import { sameOriginFrameIds } from "@/lib/frame-origin";
@@ -32,7 +30,7 @@ import { cardCaptureStatusInput } from "@/lib/save-capture-card";
 import { buildIdentityUpdate, identityMatchesCapture, identityUpdateChanges, type ExistingIdentity } from "@/lib/save-capture-identity";
 import { routeLoginCaptureByDefault, routeLoginCaptureByUsername } from "@/lib/save-capture-routing";
 import { capturedSecretAddInput } from "@/lib/save-capture-secret";
-import { pendingSavePreparationForPage, pendingSavePromptForPage } from "@/lib/pending-save-prompt";
+import { pendingSavePreparationForPage, pendingSavePromptForPage, shouldDiscardSaveCaptureOnNavigation } from "@/lib/pending-save-prompt";
 import {
   DEFAULT_PLUGIN_SECURITY_POLICY,
   idleDetectionIntervalSeconds,
@@ -161,6 +159,7 @@ export default defineBackground(() => {
     desktopUnlockedHint = false;
     activeBiometricSession = null;
     popupWorkspaceCache.clear();
+    discardAllSaveCaptures({ force: true });
     stopEmailOtpPolling();
     void cancelDeviceAssists();
   });
@@ -206,6 +205,19 @@ export default defineBackground(() => {
     if (details.frameId === 0) {
       automaticAttempts.reset(details.tabId);
       void stopEmailOtpBoostForTab(details.tabId);
+      for (const [captureId, pending] of Array.from(pendingCredentialCaptures.entries())) {
+        if (pending.tabId !== details.tabId || savingCaptures.has(captureId)) continue;
+        const settledDisplay = pending.displayedAt != null && (Date.now() - pending.displayedAt >= 2_000);
+        if (shouldDiscardSaveCaptureOnNavigation(details, { fillOrigin: pending.fillOrigin, displayed: settledDisplay })) {
+          discardSaveCapture(captureId, { force: true });
+        }
+      }
+      for (const [captureId, preparing] of Array.from(preparingCredentialCaptures.entries())) {
+        if (preparing.tabId !== details.tabId) continue;
+        if (shouldDiscardSaveCaptureOnNavigation(details, { fillOrigin: preparing.fillOrigin, displayed: false })) {
+          discardPreparingSaveCapture(captureId);
+        }
+      }
     }
   });
   browser.webNavigation.onHistoryStateUpdated.addListener((details) => {
@@ -221,24 +233,24 @@ export default defineBackground(() => {
   browser.webNavigation.onCompleted.addListener((details) => {
     if (details.frameId === 0) void presentPendingSavePromptForTab(details.tabId);
   });
-  browser.windows.onRemoved.addListener((windowId) => {
-    const captureId = saveCaptureIdsByWindow.get(windowId);
-    if (!captureId) return;
-    saveCaptureIdsByWindow.delete(windowId);
-    saveCaptureWindows.delete(captureId);
-    discardSaveCapture(captureId);
-  });
   browser.notifications.onButtonClicked.addListener((notificationId, buttonIndex) => {
     if (!notificationId.startsWith(CREDENTIAL_NOTIFICATION_PREFIX)) return;
     const captureId = notificationId.slice(CREDENTIAL_NOTIFICATION_PREFIX.length);
     if (buttonIndex === 0) void saveCapture(captureId);
-    else discardSaveCapture(captureId);
+    else if (!savingCaptures.has(captureId)) discardSaveCapture(captureId, { force: true });
   });
   browser.notifications.onClicked.addListener((notificationId) => {
     if (!notificationId.startsWith(CREDENTIAL_NOTIFICATION_PREFIX)) return;
     const captureId = notificationId.slice(CREDENTIAL_NOTIFICATION_PREFIX.length);
     const pending = pendingCredentialCaptures.get(captureId);
-    if (pending) void ensureSaveCaptureWindow(captureId);
+    if (!pending) return;
+    void browser.tabs.get(pending.tabId).then(async (tab) => {
+      if (tab?.windowId != null) {
+        await browser.windows.update(tab.windowId, { focused: true }).catch(() => undefined);
+      }
+      await browser.tabs.update(pending.tabId, { active: true }).catch(() => undefined);
+      await presentPendingSavePromptForTab(pending.tabId);
+    }).catch(() => undefined);
   });
   browser.runtime.onInstalled.addListener(() => {
     popupWorkspaceCache.clear();
@@ -338,39 +350,16 @@ export default defineBackground(() => {
     if (parsed.data.kind === "vaultmesh.save-capture-popup.decision") {
       if (!isTrustedExtensionPage(sender)) return { status: "unsupported-page" as const };
       if (parsed.data.decision === "ignore") {
+        if (savingCaptures.has(parsed.data.captureId)) return { status: "failed" as const };
         const pending = pendingCredentialCaptures.get(parsed.data.captureId);
         if (!pending || pending.expiresAt <= Date.now()) {
-          discardSaveCapture(parsed.data.captureId);
+          discardSaveCapture(parsed.data.captureId, { force: true });
           return { status: "expired" as const };
         }
-        discardSaveCapture(parsed.data.captureId);
+        discardSaveCapture(parsed.data.captureId, { force: true });
         return { status: "discarded" as const };
       }
       return saveCapture(parsed.data.captureId);
-    }
-    if (parsed.data.kind === "vaultmesh.save-capture-window.get") {
-      const captureId = saveCaptureIdForWindow(sender);
-      if (!captureId) return { status: "none" as const };
-      const pending = pendingCredentialCaptures.get(captureId);
-      if (!pending || pending.expiresAt <= Date.now()) {
-        discardSaveCapture(captureId);
-        return { status: "none" as const };
-      }
-      return pending.prompt;
-    }
-    if (parsed.data.kind === "vaultmesh.save-capture-window.decision") {
-      const captureId = saveCaptureIdForWindow(sender);
-      if (!captureId) return { status: "unsupported-page" as const };
-      const pending = pendingCredentialCaptures.get(captureId);
-      if (!pending || pending.expiresAt <= Date.now()) {
-        discardSaveCapture(captureId);
-        return { status: "expired" as const };
-      }
-      if (parsed.data.decision === "ignore") {
-        discardSaveCapture(captureId);
-        return { status: "discarded" as const };
-      }
-      return saveCapture(captureId);
     }
     if (parsed.data.kind === "vaultmesh.security-policy.updated") {
       if (!isTrustedExtensionPage(sender)) return { status: "unsupported-page" as const };
@@ -552,7 +541,7 @@ export default defineBackground(() => {
       if (page.fillOrigin !== page.topOrigin) return { status: "unsupported-page" as const };
       return fillEmailOtpForTab(page.tabId, page.topOrigin, page.framePageUrl, parsed.data.candidateId, parsed.data.target, sender.frameId ?? 0);
     }
-    if (parsed.data.kind === "vaultmesh.save-capture-pending") return pendingSaveCaptureForPage(page, sender.frameId);
+    if (parsed.data.kind === "vaultmesh.save-capture-pending") return pendingSaveCaptureForPage(page, sender.frameId, parsed.data.visible === true);
     if (parsed.data.kind === "vaultmesh.otp-watch-requested") {
       try {
         await backgroundDesktopRpc("email.otp.watch", { topOrigin: page.topOrigin, active: true });
@@ -602,7 +591,7 @@ export default defineBackground(() => {
       return saveCapture(queued.captureId, { notify: false });
     }
     if (parsed.data.kind === "vaultmesh.account-stage") return stageAccount(parsed.data, page);
-    if (parsed.data.kind === "vaultmesh.save-capture-decision") return decideSaveCapture(parsed.data, page);
+    if (parsed.data.kind === "vaultmesh.save-capture-decision") return decideSaveCapture(parsed.data, { tabId: page.tabId, frameId: page.frameId });
     if (parsed.data.kind === "vaultmesh.save-capture") return queueSaveCapture(parsed.data, page);
     if (!automaticAttempts.begin(page.tabId, page.fillOrigin, parsed.data.signature, parsed.data.documentId)) return { status: "already-attempted" as const };
     return startAutomaticFillForTab(page.tabId, page.fillOrigin, parsed.data.pageContext === "otp" ? "otp" : "login", page.framePageUrl, parsed.data.target, sender.frameId ?? 0);
@@ -685,6 +674,7 @@ async function runBrowserUnlock(onUnlocked: () => Promise<void>): Promise<Browse
 async function lockExtension(onLocked: () => void | Promise<void> = () => {}): Promise<boolean> {
   popupWorkspaceCache.clear();
   desktopUnlockedHint = false;
+  discardAllSaveCaptures({ force: true });
   try {
     await backgroundDesktopRpc("vault.lock");
     await onLocked();
@@ -706,10 +696,19 @@ let activeRequestBrowserUnlock: (() => Promise<BrowserUnlockOutcome>) | null = n
 
 const CREDENTIAL_NOTIFICATION_PREFIX = "vaultmesh-credential-";
 type SaveCapture = { captureId: string; pageUrl: string; pageContext: import("@/lib/protocol").PageContext; data: CapturedSaveData };
-const pendingCredentialCaptures = new Map<string, { capture: SaveCapture; tabId: number; fillOrigin: string; expiresAt: number; timer: ReturnType<typeof setTimeout>; prompt: SaveCaptureQueuedResponse; requiresUnlock?: boolean }>();
-const saveCaptureWindows = new Map<string, number>();
-const saveCaptureIdsByWindow = new Map<number, string>();
-const openingSaveCaptureWindows = new Map<string, Promise<void>>();
+type PendingCredentialCapture = {
+  capture: SaveCapture;
+  tabId: number;
+  fillOrigin: string;
+  createdAt: number;
+  hardExpiresAt: number;
+  displayedAt: number | null;
+  expiresAt: number;
+  timer: ReturnType<typeof setTimeout>;
+  prompt: SaveCaptureQueuedResponse;
+  requiresUnlock?: boolean;
+};
+const pendingCredentialCaptures = new Map<string, PendingCredentialCapture>();
 const preparingCredentialCaptures = new Map<string, { tabId: number; fillOrigin: string; expiresAt: number; timer: ReturnType<typeof setTimeout> }>();
 const stagedAccounts = new Map<string, { username: string; expiresAt: number }>();
 
@@ -745,9 +744,7 @@ async function queueSaveCapture(
     timer,
   });
   try {
-    const result = await prepareSaveCapture(capture, page, options);
-    if (result.status === "queued" && options.notify !== false) void presentPendingSavePromptForTab(page.tabId);
-    return result;
+    return await prepareSaveCapture(capture, page, options);
   } finally {
     discardPreparingSaveCapture(capture.captureId);
   }
@@ -875,6 +872,7 @@ async function prepareSaveCapture(
   stagedAccounts.delete(stagedKey);
   if (capture.data.login?.username) currentLoginAccounts.set(stagedKey, { username: capture.data.login.username, expiresAt: Date.now() + 5 * 60_000 });
   const reconciled = await reconcileCaptureWithVault(capture, page.fillOrigin, { allowDeferredUnlock: true });
+  if (!preparingCredentialCaptures.has(capture.captureId)) return { status: "discarded" as const, captureId: capture.captureId };
   if (reconciled.status !== "ready") return reconciled;
   capture = reconciled.capture;
   let requiresUnlock = reconciled.deferredUnlock;
@@ -886,6 +884,7 @@ async function prepareSaveCapture(
       // Leave requiresUnlock false; save phase will surface unavailable desktop if needed.
     }
   }
+  if (!preparingCredentialCaptures.has(capture.captureId)) return { status: "discarded" as const, captureId: capture.captureId };
   const hostname = new URL(capture.pageUrl).hostname;
   const labels = [
     capture.data.login ? "登录信息" : "",
@@ -919,7 +918,8 @@ async function prepareSaveCapture(
         : actionValues.every((action) => action === "update")
           ? "更新这些信息？"
           : actionValues.some((action) => action === "update") ? "保存并更新这些信息？" : "保存这些信息？";
-  const expiresAt = Date.now() + SAVE_CAPTURE_DECISION_TIMEOUT_MS;
+  const now = Date.now();
+  const hardExpiresAt = now + SAVE_CAPTURE_HARD_TIMEOUT_MS;
   const prompt: SaveCaptureQueuedResponse = {
     status: "queued",
     captureId: capture.captureId,
@@ -927,103 +927,135 @@ async function prepareSaveCapture(
     labels,
     update: captureUpdate,
     ...(requiresUnlock ? { requiresUnlock: true } : {}),
-    expiresAt,
+    expiresAt: hardExpiresAt,
     actions,
   };
-  discardSaveCapture(capture.captureId);
-  const timer = setTimeout(() => discardSaveCapture(capture.captureId), SAVE_CAPTURE_DECISION_TIMEOUT_MS);
-  pendingCredentialCaptures.set(capture.captureId, { capture, tabId: page.tabId, fillOrigin: page.fillOrigin, expiresAt, timer, prompt, requiresUnlock });
+  for (const [existingId, existing] of Array.from(pendingCredentialCaptures.entries())) {
+    if (existing.tabId === page.tabId && !savingCaptures.has(existingId)) {
+      discardSaveCapture(existingId, { force: true });
+    }
+  }
+  discardSaveCapture(capture.captureId, { force: true });
+  const timer = setTimeout(() => discardSaveCapture(capture.captureId, { force: true }), SAVE_CAPTURE_HARD_TIMEOUT_MS);
+  pendingCredentialCaptures.set(capture.captureId, {
+    capture,
+    tabId: page.tabId,
+    fillOrigin: page.fillOrigin,
+    createdAt: now,
+    hardExpiresAt,
+    displayedAt: null,
+    expiresAt: hardExpiresAt,
+    timer,
+    prompt,
+    requiresUnlock,
+  });
   void setSaveCaptureBadge(page.tabId, true);
   if (options.notify !== false) {
-    // Create the independent extension window before awaiting optional OS
-    // notification APIs. Its lifecycle is not tied to the submitting tab.
-    void ensureSaveCaptureWindow(capture.captureId);
-    const permission = await browser.notifications.getPermissionLevel().catch(() => "denied" as const);
-    if (permission === "granted") {
-      await browser.notifications.create(`${CREDENTIAL_NOTIFICATION_PREFIX}${capture.captureId}`, {
-        type: "basic",
-        iconUrl: browser.runtime.getURL("/icon.svg"),
-        title: promptTitle,
-        message: requiresUnlock
-          ? "已锁定：请在 10 秒内点击保存并解锁 VaultMesh；未确认不会写入。"
-          : "请在 10 秒内确认是否保存；未确认不会写入保险库。",
-        buttons: [{ title: actionValues.every((action) => action === "update") ? "更新" : actionValues.some((action) => action === "update") ? "确认" : "保存" }, { title: "忽略" }],
-        priority: 2,
-      }).catch(() => undefined);
-    }
+    void presentPendingSavePromptForTab(page.tabId);
+    void notifySaveCapture({
+      captureId: capture.captureId,
+      title: promptTitle,
+      requiresUnlock,
+      actionValues,
+    });
   }
   return prompt;
 }
 
+async function notifySaveCapture(details: {
+  captureId: string;
+  title: string;
+  requiresUnlock: boolean;
+  actionValues: Array<"new" | "update">;
+}): Promise<void> {
+  const permission = await browser.notifications.getPermissionLevel().catch(() => "denied" as const);
+  if (permission !== "granted") return;
+  const pending = pendingCredentialCaptures.get(details.captureId);
+  if (!pending) return;
+  const isFirefox = PasskeyBrowserFactory.currentTarget() === "firefox";
+  await browser.notifications.create(`${CREDENTIAL_NOTIFICATION_PREFIX}${details.captureId}`, {
+    type: "basic",
+    iconUrl: browser.runtime.getURL("/icon.svg"),
+    title: details.title,
+    message: details.requiresUnlock
+      ? "已锁定：请尽快点击保存并解锁 VaultMesh；未确认不会写入。"
+      : "请尽快确认是否保存；未确认不会写入保险库。",
+    ...(isFirefox
+      ? {}
+      : {
+          buttons: [
+            { title: details.actionValues.every((action) => action === "update") ? "更新" : details.actionValues.some((action) => action === "update") ? "确认" : "保存" },
+            { title: "忽略" },
+          ],
+          priority: 2,
+        }),
+  }).catch(() => undefined);
+}
+
+function markSaveCaptureDisplayed(captureId: string, now = Date.now()): SaveCaptureQueuedResponse | null {
+  const pending = pendingCredentialCaptures.get(captureId);
+  if (!pending) return null;
+  if (!savingCaptures.has(captureId) && pending.expiresAt <= now) {
+    discardSaveCapture(captureId, { force: true });
+    return null;
+  }
+  if (pending.displayedAt == null) {
+    pending.displayedAt = now;
+    const nextExpiresAt = Math.min(pending.hardExpiresAt, now + SAVE_CAPTURE_DECISION_TIMEOUT_MS);
+    pending.expiresAt = nextExpiresAt;
+    pending.prompt = { ...pending.prompt, expiresAt: nextExpiresAt };
+    if (!savingCaptures.has(captureId)) {
+      clearTimeout(pending.timer);
+      pending.timer = setTimeout(() => discardSaveCapture(captureId, { force: true }), Math.max(0, nextExpiresAt - now));
+    }
+  }
+  return pending.prompt;
+}
+
 function pendingSaveCaptureForPage(
-  page: { tabId: number; fillOrigin: string },
+  page: { tabId: number; fillOrigin?: string },
   frameId: number | undefined,
+  visible = false,
 ): SaveCaptureQueuedResponse | { status: "preparing"; captureId: string } | { status: "none" } {
   const selected = pendingSavePromptForPage(pendingCredentialCaptures, page, frameId);
-  for (const captureId of selected.expiredCaptureIds) discardSaveCapture(captureId);
-  if (selected.prompt) return selected.prompt;
+  for (const captureId of selected.expiredCaptureIds) discardSaveCapture(captureId, { force: true });
+  if (selected.prompt) {
+    if (!visible) return selected.prompt;
+    return markSaveCaptureDisplayed(selected.prompt.captureId) ?? { status: "none" };
+  }
   const preparing = pendingSavePreparationForPage(preparingCredentialCaptures, page, frameId);
   for (const captureId of preparing.expiredCaptureIds) discardPreparingSaveCapture(captureId);
   return preparing.captureId ? { status: "preparing", captureId: preparing.captureId } : { status: "none" };
 }
 
 async function presentPendingSavePromptForTab(tabId: number): Promise<void> {
-  const tab = await browser.tabs.get(tabId).catch(() => null);
-  const fillOrigin = getHttpOrigin(tab?.url);
-  if (!tab || !fillOrigin) return;
-  const selected = pendingSavePromptForPage(pendingCredentialCaptures, { tabId, fillOrigin }, 0);
-  for (const captureId of selected.expiredCaptureIds) discardSaveCapture(captureId);
+  const selected = pendingSavePromptForPage(pendingCredentialCaptures, { tabId }, 0);
+  for (const captureId of selected.expiredCaptureIds) discardSaveCapture(captureId, { force: true });
   if (!selected.prompt) return;
-  await presentBrowserSaveConfirmation(() => ensureSaveCaptureWindow(selected.prompt!.captureId));
-}
-
-async function ensureSaveCaptureWindow(captureId: string): Promise<void> {
-  const pending = pendingCredentialCaptures.get(captureId);
-  if (!pending || pending.expiresAt <= Date.now()) return;
-  const submittingTab = await browser.tabs.get(pending.tabId).catch(() => null);
-  const anchorWindow = submittingTab?.windowId != null
-    ? await browser.windows.get(submittingTab.windowId).catch(() => null)
-    : await browser.windows.getLastFocused().catch(() => null);
-  const position = saveConfirmationWindowPosition(anchorWindow);
-  const existingWindowId = saveCaptureWindows.get(captureId);
-  if (existingWindowId != null) {
-    const focused = await browser.windows.update(existingWindowId, { focused: true, ...position }).then(() => true).catch(() => false);
-    if (focused) return;
-    saveCaptureWindows.delete(captureId);
-    saveCaptureIdsByWindow.delete(existingWindowId);
-  }
-  const opening = openingSaveCaptureWindows.get(captureId);
-  if (opening) return opening;
-  const creation = (async () => {
-    const created = await browser.windows.create({
-      url: browser.runtime.getURL("/save-confirmation.html"),
-      type: "popup",
-      focused: true,
-      width: SAVE_CONFIRMATION_WINDOW_WIDTH,
-      height: SAVE_CONFIRMATION_WINDOW_HEIGHT,
-      ...position,
-    });
-    const createdId = created?.id;
-    if (createdId == null) return;
-    const current = pendingCredentialCaptures.get(captureId);
-    if (!current || current.expiresAt <= Date.now()) {
-      await browser.windows.remove(createdId).catch(() => undefined);
-      return;
+  const reply = await browser.tabs.sendMessage(
+    tabId,
+    { kind: "vaultmesh.save-capture-ready", prompt: selected.prompt },
+    { frameId: 0 },
+  ).catch(() => null) as { status?: unknown; visible?: unknown } | null;
+  if (reply?.status === "shown" && reply?.visible === true) {
+    const synced = markSaveCaptureDisplayed(selected.prompt.captureId);
+    if (synced && synced.expiresAt !== selected.prompt.expiresAt) {
+      void browser.tabs.sendMessage(
+        tabId,
+        { kind: "vaultmesh.save-capture-ready", prompt: synced },
+        { frameId: 0 },
+      ).catch(() => undefined);
     }
-    saveCaptureWindows.set(captureId, createdId);
-    saveCaptureIdsByWindow.set(createdId, captureId);
-  })().finally(() => openingSaveCaptureWindows.delete(captureId));
-  openingSaveCaptureWindows.set(captureId, creation);
-  return creation;
+  }
 }
 
 async function pendingSaveCaptureForActiveTab(): Promise<SaveCaptureQueuedResponse | { status: "none" }> {
   const [tab] = await browser.tabs.query({ active: true, lastFocusedWindow: true });
-  const fillOrigin = getHttpOrigin(tab?.url);
-  if (tab?.id == null || !fillOrigin) return { status: "none" };
-  const selected = pendingSavePromptForPage(pendingCredentialCaptures, { tabId: tab.id, fillOrigin }, 0);
-  for (const captureId of selected.expiredCaptureIds) discardSaveCapture(captureId);
-  return selected.prompt ?? { status: "none" };
+  if (tab?.id == null) return { status: "none" };
+  const selected = pendingSavePromptForPage(pendingCredentialCaptures, { tabId: tab.id }, 0);
+  for (const captureId of selected.expiredCaptureIds) discardSaveCapture(captureId, { force: true });
+  if (!selected.prompt) return { status: "none" };
+  return markSaveCaptureDisplayed(selected.prompt.captureId) ?? { status: "none" };
 }
 
 async function setSaveCaptureBadge(tabId: number, visible: boolean): Promise<void> {
@@ -1095,16 +1127,18 @@ async function planCardCapture(card: CapturedCard): Promise<CapturedCard | null>
 
 async function decideSaveCapture(
   decision: { captureId: string; decision: "save" | "ignore" },
-  page: { tabId: number; fillOrigin: string },
+  page: { tabId: number; frameId: number },
 ) {
+  if (page.frameId !== 0) return { status: "unsupported-page" as const };
   const pending = pendingCredentialCaptures.get(decision.captureId);
-  if (!pending || pending.expiresAt <= Date.now()) {
-    discardSaveCapture(decision.captureId);
+  if (!pending || (!savingCaptures.has(decision.captureId) && pending.expiresAt <= Date.now())) {
+    discardSaveCapture(decision.captureId, { force: true });
     return { status: "expired" as const };
   }
-  if (pending.tabId !== page.tabId || pending.fillOrigin !== page.fillOrigin) return { status: "unsupported-page" as const };
+  if (pending.tabId !== page.tabId) return { status: "unsupported-page" as const };
   if (decision.decision === "ignore") {
-    discardSaveCapture(decision.captureId);
+    if (savingCaptures.has(decision.captureId)) return { status: "failed" as const };
+    discardSaveCapture(decision.captureId, { force: true });
     return { status: "discarded" as const };
   }
   return saveCapture(decision.captureId);
@@ -1198,7 +1232,7 @@ async function performSaveCapture(captureId: string, options: { notify?: boolean
       errorMessage: error instanceof DesktopRpcError ? error.message.slice(0, 256) : undefined,
     };
   } finally {
-    discardSaveCapture(captureId);
+    discardSaveCapture(captureId, { force: false });
   }
 }
 
@@ -1280,20 +1314,30 @@ function uniqueCustomFields(values: Array<{ label: string; value: string }>): Ar
   }).slice(0, 50);
 }
 
-function discardSaveCapture(captureId: string) {
+function discardSaveCapture(captureId: string, options: { force?: boolean } = {}) {
   const pending = pendingCredentialCaptures.get(captureId);
   if (pending) clearTimeout(pending.timer);
   pendingCredentialCaptures.delete(captureId);
-  const windowId = saveCaptureWindows.get(captureId);
-  if (windowId != null) {
-    saveCaptureWindows.delete(captureId);
-    saveCaptureIdsByWindow.delete(windowId);
-    void browser.windows.remove(windowId).catch(() => undefined);
-  }
-  if (pending && !Array.from(pendingCredentialCaptures.values()).some((entry) => entry.tabId === pending.tabId)) {
-    void setSaveCaptureBadge(pending.tabId, false);
+  if (pending) {
+    if (!Array.from(pendingCredentialCaptures.values()).some((entry) => entry.tabId === pending.tabId)) {
+      void setSaveCaptureBadge(pending.tabId, false);
+    }
+    void browser.tabs.sendMessage(
+      pending.tabId,
+      { kind: "vaultmesh.save-capture-dismiss", captureId, force: options.force === true },
+      { frameId: 0 },
+    ).catch(() => undefined);
   }
   void browser.notifications.clear(`${CREDENTIAL_NOTIFICATION_PREFIX}${captureId}`).catch(() => undefined);
+}
+
+function discardAllSaveCaptures(options: { force?: boolean } = { force: true }) {
+  for (const captureId of Array.from(preparingCredentialCaptures.keys())) {
+    discardPreparingSaveCapture(captureId);
+  }
+  for (const captureId of Array.from(pendingCredentialCaptures.keys())) {
+    discardSaveCapture(captureId, options);
+  }
 }
 
 function discardPreparingSaveCapture(captureId: string) {
@@ -1302,16 +1346,11 @@ function discardPreparingSaveCapture(captureId: string) {
   preparingCredentialCaptures.delete(captureId);
 }
 
-function saveCaptureIdForWindow(sender: Browser.runtime.MessageSender): string | null {
-  if (sender.id !== browser.runtime.id || sender.url !== browser.runtime.getURL("/save-confirmation.html")) return null;
-  const windowId = sender.tab?.windowId;
-  return windowId == null ? null : saveCaptureIdsByWindow.get(windowId) ?? null;
-}
-
 function clearUnlockedSessionState(): void {
   popupWorkspaceCache.clear();
   desktopUnlockedHint = false;
   pendingPluginFill = null;
+  discardAllSaveCaptures({ force: true });
   stopEmailOtpPolling();
   void cancelDeviceAssists();
 }

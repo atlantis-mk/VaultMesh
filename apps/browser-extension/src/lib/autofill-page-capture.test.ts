@@ -211,13 +211,15 @@ describe("startAutofillPage save capture", () => {
     controller.dispose();
   });
 
-  it("dispatches the full capture without showing a second page confirmation", async () => {
+  it("shows the unified in-page save prompt after capture resolves without exposing DOM metadata", async () => {
     document.body.innerHTML = `<form><h1>Sign in</h1><input autocomplete="username" value="ada@example.test"><input type="password" autocomplete="current-password" value="saved password"></form>`;
     let promptVisibleWhenCaptureStarted: boolean | null = null;
+    const captureIdHolder: { id?: string } = {};
     const sendMessage = vi.fn(async (message: unknown) => {
       const value = message as { kind?: string; captureId?: string };
       if (value.kind === "vaultmesh.save-capture") {
-        promptVisibleWhenCaptureStarted = document.querySelector<HTMLElement>("[data-vaultmesh-save-prompt]")?.style.display !== "none";
+        captureIdHolder.id = value.captureId;
+        promptVisibleWhenCaptureStarted = controller.savePrompt.visible;
         return { status: "queued", captureId: value.captureId, hostname: "localhost", labels: ["登录信息"], update: false, expiresAt: Date.now() + 10_000 };
       }
       if (value.kind === "vaultmesh.save-capture-decision") return { status: "saved" };
@@ -234,7 +236,9 @@ describe("startAutofillPage save capture", () => {
     expect(promptVisibleWhenCaptureStarted).toBe(false);
     await Promise.resolve();
 
-    expect(controller.savePrompt.visible).toBe(false);
+    expect(controller.savePrompt.visible).toBe(true);
+    expect(controller.savePrompt.captureId).toBe(captureIdHolder.id);
+    expect(document.querySelector("[data-vaultmesh-save-prompt]")).toBeNull();
     controller.savePrompt.show({ captureId: crypto.randomUUID(), hostname: "localhost", labels: ["登录信息"], update: true });
     expect(controller.savePrompt.title).toBe("更新密码？");
     controller.savePrompt.show({
@@ -242,7 +246,6 @@ describe("startAutofillPage save capture", () => {
       actions: { login: "new", card: "update" },
     });
     expect(controller.savePrompt.title).toBe("保存并更新这些信息？");
-    expect(document.querySelector("[data-vaultmesh-save-prompt]")).not.toBeNull();
     await controller.savePrompt.choose("save");
     expect(sendMessage).toHaveBeenCalledWith(expect.objectContaining({
       kind: "vaultmesh.save-capture-decision",
@@ -251,7 +254,7 @@ describe("startAutofillPage save capture", () => {
     controller.dispose();
   });
 
-  it("keeps the page prompt hidden when an independent confirmation is pending after navigation", async () => {
+  it("shows the in-page save prompt when resuming a pending capture after navigation", async () => {
     document.body.innerHTML = `<main><h1>Dashboard</h1></main>`;
     const captureId = crypto.randomUUID();
     const sendMessage = vi.fn(async (message: unknown) => (message as { kind?: string }).kind === "vaultmesh.save-capture-pending"
@@ -262,13 +265,13 @@ describe("startAutofillPage save capture", () => {
     await Promise.resolve();
     await Promise.resolve();
 
-    expect(sendMessage).toHaveBeenCalledWith({ kind: "vaultmesh.save-capture-pending" });
-    expect(controller.savePrompt.visible).toBe(false);
-    expect(controller.savePrompt.captureId).toBeNull();
+    expect(sendMessage).toHaveBeenCalledWith({ kind: "vaultmesh.save-capture-pending", visible: true });
+    expect(controller.savePrompt.visible).toBe(true);
+    expect(controller.savePrompt.captureId).toBe(captureId);
     controller.dispose();
   });
 
-  it("does not show a page prompt when the background reports an independent confirmation", async () => {
+  it("shows the in-page save prompt when the background pushes a pending capture", async () => {
     document.body.innerHTML = `<main><h1>Dashboard</h1></main>`;
     const captureId = crypto.randomUUID();
     const sendMessage = vi.fn(async () => ({ status: "none" }));
@@ -283,8 +286,8 @@ describe("startAutofillPage save capture", () => {
       expiresAt: Date.now() + 10_000,
       actions: { login: "new" },
     })).toBe(true);
-    expect(controller.savePrompt.visible).toBe(false);
-    expect(controller.savePrompt.captureId).toBeNull();
+    expect(controller.savePrompt.visible).toBe(true);
+    expect(controller.savePrompt.captureId).toBe(captureId);
     controller.dispose();
   });
 
@@ -305,8 +308,8 @@ describe("startAutofillPage save capture", () => {
     await vi.advanceTimersByTimeAsync(251);
 
     expect(pendingLookups).toBe(2);
-    expect(controller.savePrompt.visible).toBe(false);
-    expect(controller.savePrompt.captureId).toBeNull();
+    expect(controller.savePrompt.visible).toBe(true);
+    expect(controller.savePrompt.captureId).toBe(captureId);
     controller.dispose();
   });
 
@@ -327,8 +330,8 @@ describe("startAutofillPage save capture", () => {
     await vi.advanceTimersByTimeAsync(2_100);
 
     expect(pendingLookups).toBe(5);
-    expect(controller.savePrompt.visible).toBe(false);
-    expect(controller.savePrompt.captureId).toBeNull();
+    expect(controller.savePrompt.visible).toBe(true);
+    expect(controller.savePrompt.captureId).toBe(captureId);
     controller.dispose();
   });
 
@@ -348,7 +351,7 @@ describe("startAutofillPage save capture", () => {
     expect(sendMessage.mock.calls.filter(([message]) => (message as { kind?: string }).kind === "vaultmesh.save-capture-pending")).toHaveLength(1);
   });
 
-  it("leaves the ten-second expiry to the background without creating a page prompt", async () => {
+  it("hides locally at expiry without sending a synthetic ignore decision to the background", async () => {
     vi.useFakeTimers();
     document.body.innerHTML = `<form><h1>Sign in</h1><input autocomplete="username" value="ada@example.test"><input type="password" autocomplete="current-password" value="saved password"></form>`;
     const sendMessage = vi.fn(async (message: unknown) => {
@@ -363,13 +366,13 @@ describe("startAutofillPage save capture", () => {
 
     document.querySelector("form")!.dispatchEvent(new SubmitEvent("submit", { bubbles: true, cancelable: true }));
     await vi.advanceTimersByTimeAsync(1);
-    expect(controller.savePrompt.visible).toBe(false);
+    expect(controller.savePrompt.visible).toBe(true);
 
-    await vi.advanceTimersByTimeAsync(9_998);
+    await vi.advanceTimersByTimeAsync(9_900);
     expect(sendMessage).not.toHaveBeenCalledWith(expect.objectContaining({ kind: "vaultmesh.save-capture-decision" }));
-    expect(controller.savePrompt.visible).toBe(false);
+    expect(controller.savePrompt.visible).toBe(true);
 
-    await vi.advanceTimersByTimeAsync(1);
+    await vi.advanceTimersByTimeAsync(200);
     expect(sendMessage).not.toHaveBeenCalledWith(expect.objectContaining({ kind: "vaultmesh.save-capture-decision" }));
     expect(controller.savePrompt.visible).toBe(false);
     controller.dispose();
@@ -427,7 +430,7 @@ describe("startAutofillPage save capture", () => {
     await Promise.resolve();
     await Promise.resolve();
 
-    expect(document.querySelector<HTMLElement>("[data-vaultmesh-save-prompt]")?.dataset.vaultmeshQueueFailure).toBe("background-outdated");
+    expect(controller.savePrompt.queueFailure).toBe("background-outdated");
     controller.dispose();
   });
 
@@ -445,9 +448,8 @@ describe("startAutofillPage save capture", () => {
     await Promise.resolve();
     await Promise.resolve();
 
-    const prompt = document.querySelector<HTMLElement>("[data-vaultmesh-save-prompt]");
-    expect(prompt?.dataset.vaultmeshQueueFailure).toBe("account-check-failed");
-    expect(prompt?.dataset.vaultmeshPromptTitle).toBe("正在检查账号…");
+    expect(controller.savePrompt.queueFailure).toBe("account-check-failed");
+    expect(controller.savePrompt.title).toBe("正在检查账号…");
     expect(controller.savePrompt.visible).toBe(true);
     controller.dispose();
   });
@@ -616,11 +618,15 @@ describe("startAutofillPage save capture", () => {
 
     captureResolvers[1]!({ status: "queued", captureId: captureIds[1], hostname: "localhost", labels: ["登录信息"], update: false, expiresAt: Date.now() + 10_000 });
     await Promise.resolve();
-    expect(controller.savePrompt.visible).toBe(false);
+    expect(controller.savePrompt.visible).toBe(true);
+    expect(controller.savePrompt.captureId).toBe(captureIds[1]);
+    expect(controller.savePrompt.title).toBe("保存新账号？");
 
     captureResolvers[0]!({ status: "queued", captureId: captureIds[0], hostname: "localhost", labels: ["登录信息"], update: true, expiresAt: Date.now() + 10_000 });
     await Promise.resolve();
-    expect(controller.savePrompt.visible).toBe(false);
+    expect(controller.savePrompt.visible).toBe(true);
+    expect(controller.savePrompt.captureId).toBe(captureIds[1]);
+    expect(controller.savePrompt.title).toBe("保存新账号？");
     expect(sendMessage).toHaveBeenCalledWith({ kind: "vaultmesh.save-capture-decision", captureId: captureIds[0], decision: "ignore" });
     controller.dispose();
   });
@@ -644,20 +650,334 @@ describe("startAutofillPage save capture", () => {
       actions: { login: "new" },
     });
 
-    const host = document.querySelector<HTMLElement>("[data-vaultmesh-save-prompt]")!;
     expect(prompt.visible).toBe(true);
-    expect(host.dataset.vaultmeshQueueFailure).toBeUndefined();
+    expect(prompt.queueFailure).toBeNull();
 
-    // Trigger save via prompt API and verify auto-close timer does not expire during unlock wait.
+    // Trigger save via prompt API and verify countdown timer does not expire during unlock wait.
     const choosing = prompt.choose("save");
     await vi.advanceTimersByTimeAsync(15_000);
     expect(onDecision).toHaveBeenCalledTimes(1);
     expect(onDecision).toHaveBeenCalledWith(captureId, "save");
+
+    // Non-forced dismiss while busy preserves inline feedback.
+    prompt.dismiss(captureId, false);
+    expect(prompt.visible).toBe(true);
 
     resolveDecision!({ status: "saved" });
     await choosing;
     await vi.advanceTimersByTimeAsync(1_600);
     expect(prompt.visible).toBe(false);
     prompt.destroy();
+  });
+
+  it("preserves visible prompt across SPA route invalidation and skips WeakSet UI in discovery", async () => {
+    document.body.innerHTML = `<main><input autocomplete="username" value=""></main>`;
+    makeVisible(document.querySelector("input")!);
+    const originalAttachShadow = Element.prototype.attachShadow;
+    const closedRoots = new WeakMap<Element, ShadowRoot>();
+    const attachSpy = vi.spyOn(Element.prototype, "attachShadow").mockImplementation(function (this: Element, init: ShadowRootInit) {
+      const root = originalAttachShadow.call(this, init);
+      closedRoots.set(this, root);
+      return root;
+    });
+    vi.stubGlobal("chrome", { dom: { openOrClosedShadowRoot: (el: Element) => closedRoots.get(el) ?? null } });
+
+    const captureId = crypto.randomUUID();
+    const sendMessage = vi.fn(async (message: unknown) => {
+      const kind = (message as { kind?: string }).kind;
+      if (kind === "vaultmesh.save-capture-pending") {
+        return { status: "queued", captureId, hostname: "app.example.test", labels: ["登录信息"], update: false, expiresAt: Date.now() + 10_000 };
+      }
+      return {};
+    });
+    const controller = startAutofillPage(document, crypto.randomUUID(), sendMessage);
+    attachSpy.mockRestore();
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(controller.savePrompt.visible).toBe(true);
+
+    controller.invalidatePageContext();
+    expect(controller.savePrompt.visible).toBe(true);
+
+    const { discoverFields } = await import("./form-discovery");
+    const discovered = discoverFields(document);
+    expect(discovered.descriptors.length).toBe(1);
+
+    controller.dismissPendingCapture(captureId, true);
+    expect(controller.savePrompt.visible).toBe(false);
+    controller.dispose();
+  });
+
+  it("enforces anti-clickjacking dwell/integrity checks and supports keyboard activation", async () => {
+    const { SaveCapturePrompt } = await import("./save-capture-prompt");
+    vi.useFakeTimers();
+    const originalAttachShadow = Element.prototype.attachShadow;
+    let capturedHost: HTMLElement | null = null;
+    let capturedShadow: ShadowRoot | null = null;
+    const attachSpy = vi.spyOn(Element.prototype, "attachShadow").mockImplementation(function (this: Element, init: ShadowRootInit) {
+      const root = originalAttachShadow.call(this, init);
+      capturedHost = this as HTMLElement;
+      capturedShadow = root;
+      return root;
+    });
+
+    let saveClickHandler: ((event: MouseEvent) => void) | null = null;
+    const origAddEventListener = HTMLButtonElement.prototype.addEventListener;
+    const addListenerSpy = vi.spyOn(HTMLButtonElement.prototype, "addEventListener").mockImplementation(function (
+      this: HTMLButtonElement,
+      type: string,
+      listener: EventListenerOrEventListenerObject,
+      options?: boolean | AddEventListenerOptions,
+    ) {
+      if (type === "click" && this.classList.contains("primary") && typeof listener === "function") {
+        saveClickHandler = listener as (event: MouseEvent) => void;
+      }
+      return origAddEventListener.call(this, type, listener, options);
+    });
+
+    const onDecision = vi.fn(async () => ({ status: "saved" as const }));
+    const prompt = new SaveCapturePrompt(document, onDecision);
+    attachSpy.mockRestore();
+    addListenerSpy.mockRestore();
+    const saveButton = capturedShadow!.querySelector("button.primary") as HTMLButtonElement;
+    Object.defineProperty(saveButton, "getBoundingClientRect", {
+      value: () => ({ left: 100, top: 20, right: 150, bottom: 46, width: 50, height: 26, x: 100, y: 20, toJSON() {} }),
+    });
+    let pointTarget: Element | null = capturedHost;
+    Object.defineProperty(document, "elementFromPoint", {
+      configurable: true,
+      value: () => pointTarget,
+    });
+
+    prompt.show({
+      captureId: crypto.randomUUID(),
+      hostname: "example.test",
+      labels: ["登录信息"],
+      update: false,
+      expiresAt: Date.now() + 10_000,
+    });
+
+    // Zero dataset leakage and no auto-focus on mount.
+    expect(Object.keys(capturedHost!.dataset)).toEqual([]);
+    expect(capturedShadow!.activeElement).toBeNull();
+
+    // Untrusted click rejected (both via real DOM dispatch and handler).
+    saveButton.dispatchEvent(new MouseEvent("click", { bubbles: true, clientX: 110, clientY: 30 }));
+    saveClickHandler!({ isTrusted: false, detail: 1, clientX: 110, clientY: 30 } as unknown as MouseEvent);
+    expect(onDecision).not.toHaveBeenCalled();
+
+    // Trusted click before 500ms dwell rejected.
+    saveClickHandler!({ isTrusted: true, detail: 1, clientX: 110, clientY: 30 } as unknown as MouseEvent);
+    expect(onDecision).not.toHaveBeenCalled();
+
+    // Advance past 500ms, then tamper opacity -> tick heals and resets dwell!
+    await vi.advanceTimersByTimeAsync(550);
+    capturedHost!.style.opacity = "0.2";
+    await vi.advanceTimersByTimeAsync(120);
+    expect(capturedHost!.style.opacity).toBe("1");
+    saveClickHandler!({ isTrusted: true, detail: 1, clientX: 110, clientY: 30 } as unknown as MouseEvent);
+    expect(onDecision).not.toHaveBeenCalled();
+
+    // Occluded elementFromPoint fails closed.
+    await vi.advanceTimersByTimeAsync(550);
+    pointTarget = document.body;
+    saveClickHandler!({ isTrusted: true, detail: 1, clientX: 110, clientY: 30 } as unknown as MouseEvent);
+    expect(onDecision).not.toHaveBeenCalled();
+
+    // Tampered <html> opacity fails closed.
+    pointTarget = capturedHost;
+    document.documentElement.style.opacity = "0.5";
+    saveClickHandler!({ isTrusted: true, detail: 1, clientX: 110, clientY: 30 } as unknown as MouseEvent);
+    expect(onDecision).not.toHaveBeenCalled();
+    document.documentElement.style.opacity = "";
+
+    // Keyboard activation (detail === 0) with focused saveButton passes hit-test at button center.
+    Object.defineProperty(capturedShadow!, "activeElement", { configurable: true, get: () => saveButton });
+    saveClickHandler!({ isTrusted: true, detail: 0, clientX: 0, clientY: 0 } as unknown as MouseEvent);
+    await Promise.resolve();
+    expect(onDecision).toHaveBeenCalledTimes(1);
+    expect(onDecision).toHaveBeenCalledWith(expect.any(String), "save");
+
+    // Pointer activation (>=500ms, unoccluded) also succeeds on a fresh prompt.
+    const onPointerDecision = vi.fn(async () => ({ status: "saved" as const }));
+    let pointerClickHandler: ((event: MouseEvent) => void) | null = null;
+    const pointerListenerSpy = vi.spyOn(HTMLButtonElement.prototype, "addEventListener").mockImplementation(function (
+      this: HTMLButtonElement,
+      type: string,
+      listener: EventListenerOrEventListenerObject,
+      options?: boolean | AddEventListenerOptions,
+    ) {
+      if (type === "click" && this.classList.contains("primary") && typeof listener === "function") {
+        pointerClickHandler = listener as (event: MouseEvent) => void;
+      }
+      return origAddEventListener.call(this, type, listener, options);
+    });
+    const pointerAttachSpy = vi.spyOn(Element.prototype, "attachShadow").mockImplementation(function (this: Element, init: ShadowRootInit) {
+      const root = originalAttachShadow.call(this, init);
+      pointTarget = this;
+      return root;
+    });
+    const pointerPrompt = new SaveCapturePrompt(document, onPointerDecision);
+    pointerListenerSpy.mockRestore();
+    pointerAttachSpy.mockRestore();
+    pointerPrompt.show({
+      captureId: crypto.randomUUID(),
+      hostname: "example.test",
+      labels: ["登录信息"],
+      update: false,
+      expiresAt: Date.now() + 10_000,
+    });
+    await vi.advanceTimersByTimeAsync(550);
+    pointerClickHandler!({ isTrusted: true, detail: 1, clientX: 110, clientY: 30 } as unknown as MouseEvent);
+    await Promise.resolve();
+    expect(onPointerDecision).toHaveBeenCalledTimes(1);
+
+    delete (document as { elementFromPoint?: unknown }).elementFromPoint;
+    pointerPrompt.destroy();
+    prompt.destroy();
+  });
+
+  it("never mounts or renders SaveCapturePrompt inside a subframe", () => {
+    document.body.innerHTML = `<form><input autocomplete="username" value="ada@example.test"><input type="password" autocomplete="current-password" value="pw"></form>`;
+    const topStub = {} as Window;
+    const origTop = Object.getOwnPropertyDescriptor(window, "top");
+    Object.defineProperty(window, "top", { configurable: true, get: () => topStub });
+    try {
+      const sendMessage = vi.fn(async () => ({ status: "none" }));
+      const controller = startAutofillPage(document, crypto.randomUUID(), sendMessage);
+      expect(controller.showPendingCapture({
+        status: "queued",
+        captureId: crypto.randomUUID(),
+        hostname: "example.test",
+        labels: ["登录信息"],
+        update: false,
+        expiresAt: Date.now() + 10_000,
+      })).toBe(false);
+      expect(controller.savePrompt.visible).toBe(false);
+      controller.dispose();
+    } finally {
+      if (origTop) Object.defineProperty(window, "top", origTop);
+    }
+  });
+
+  it("does not self-destruct with ignore when background push arrives before save-capture response", async () => {
+    document.body.innerHTML = `<form><input autocomplete="username" value="ada@example.test"><input type="password" autocomplete="current-password" value="pw-123"></form>`;
+    let resolveCapture!: (value: unknown) => void;
+    let captureId = "";
+    const sendMessage = vi.fn((message: unknown) => {
+      const msg = message as { kind?: string; captureId?: string };
+      if (msg.kind === "vaultmesh.save-capture") {
+        captureId = msg.captureId!;
+        return new Promise<unknown>((resolve) => { resolveCapture = resolve; });
+      }
+      return Promise.resolve({});
+    });
+    const controller = startAutofillPage(document, crypto.randomUUID(), sendMessage);
+    document.querySelector("form")!.dispatchEvent(new SubmitEvent("submit", { bubbles: true, cancelable: true }));
+
+    const pushedPrompt = {
+      status: "queued" as const,
+      captureId,
+      hostname: "localhost",
+      labels: ["登录信息"],
+      update: false,
+      expiresAt: Date.now() + 10_000,
+      actions: { login: "new" as const },
+    };
+    expect(controller.showPendingCapture(pushedPrompt)).toBe(true);
+    expect(controller.savePrompt.visible).toBe(true);
+
+    // Response resolves AFTER push with the initial 25s expiresAt: must NOT ignore or overwrite synced 10s expiresAt.
+    resolveCapture({ ...pushedPrompt, expiresAt: pushedPrompt.expiresAt + 15_000 });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(controller.savePrompt.visible).toBe(true);
+    expect(controller.savePrompt.captureId).toBe(captureId);
+    expect(sendMessage).not.toHaveBeenCalledWith(expect.objectContaining({ kind: "vaultmesh.save-capture-decision", decision: "ignore" }));
+    controller.dispose();
+  });
+
+  it("preserves in-flight save-capture across SPA invalidatePageContext", async () => {
+    document.body.innerHTML = `<form><input autocomplete="username" value="ada@example.test"><input type="password" autocomplete="current-password" value="pw-123"></form>`;
+    let resolveCapture!: (value: unknown) => void;
+    let captureId = "";
+    const sendMessage = vi.fn((message: unknown) => {
+      const msg = message as { kind?: string; captureId?: string };
+      if (msg.kind === "vaultmesh.save-capture") {
+        captureId = msg.captureId!;
+        return new Promise<unknown>((resolve) => { resolveCapture = resolve; });
+      }
+      if (msg.kind === "vaultmesh.save-capture-pending") return Promise.resolve({ status: "preparing", captureId });
+      return Promise.resolve({});
+    });
+    const controller = startAutofillPage(document, crypto.randomUUID(), sendMessage);
+    document.querySelector("form")!.dispatchEvent(new SubmitEvent("submit", { bubbles: true, cancelable: true }));
+
+    controller.invalidatePageContext();
+    resolveCapture({
+      status: "queued",
+      captureId,
+      hostname: "localhost",
+      labels: ["登录信息"],
+      update: false,
+      expiresAt: Date.now() + 25_000,
+      actions: { login: "new" },
+    });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(controller.savePrompt.visible).toBe(true);
+    expect(controller.savePrompt.captureId).toBe(captureId);
+    expect(sendMessage).not.toHaveBeenCalledWith(expect.objectContaining({ kind: "vaultmesh.save-capture-decision", decision: "ignore" }));
+    controller.dispose();
+  });
+
+  it("removes the popover attribute when showPopover throws so fixed fallback remains visible", async () => {
+    const { SaveCapturePrompt } = await import("./save-capture-prompt");
+    const originalAttachShadow = Element.prototype.attachShadow;
+    let capturedHost: HTMLElement | null = null;
+    vi.spyOn(Element.prototype, "attachShadow").mockImplementation(function (this: Element, init: ShadowRootInit) {
+      capturedHost = this as HTMLElement;
+      return originalAttachShadow.call(this, init);
+    });
+    const proto = HTMLDivElement.prototype as HTMLDivElement & { showPopover?: () => void };
+    const origDesc = Object.getOwnPropertyDescriptor(proto, "showPopover");
+    Object.defineProperty(proto, "showPopover", {
+      configurable: true,
+      value: () => { throw new Error("NotSupportedError"); },
+    });
+    try {
+      const prompt = new SaveCapturePrompt(document, async () => ({ status: "saved" }));
+      prompt.show({
+        captureId: crypto.randomUUID(),
+        hostname: "example.test",
+        labels: ["登录信息"],
+        update: false,
+        expiresAt: Date.now() + 10_000,
+      });
+      expect(prompt.visible).toBe(true);
+      expect(capturedHost!.hasAttribute("popover")).toBe(false);
+      prompt.destroy();
+    } finally {
+      if (origDesc) Object.defineProperty(proto, "showPopover", origDesc);
+      else delete (proto as { showPopover?: () => void }).showPopover;
+    }
+  });
+
+  it("hides cleanly without queue failure when background returns discarded", async () => {
+    document.body.innerHTML = `<form><input autocomplete="username" value="ada@example.test"><input type="password" autocomplete="current-password" value="pw-123"></form>`;
+    const sendMessage = vi.fn(async (message: unknown) => {
+      const msg = message as { kind?: string; captureId?: string };
+      return msg.kind === "vaultmesh.save-capture" ? { status: "discarded", captureId: msg.captureId } : {};
+    });
+    const controller = startAutofillPage(document, crypto.randomUUID(), sendMessage);
+    document.querySelector("form")!.dispatchEvent(new SubmitEvent("submit", { bubbles: true, cancelable: true }));
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(controller.savePrompt.visible).toBe(false);
+    expect(controller.savePrompt.queueFailure).toBeNull();
+    controller.dispose();
   });
 });

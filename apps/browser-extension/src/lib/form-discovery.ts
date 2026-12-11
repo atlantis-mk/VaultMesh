@@ -47,7 +47,35 @@ const MAX_CLUSTER_CONTROLS = 80;
  * Extension-injected UI is never page structure: discovery must not descend
  * into it, and its own attribute churn must not schedule page rescans.
  */
-export const VAULTMESH_UI_SELECTOR = "[data-vaultmesh-autofill],[data-vaultmesh-autofill-trigger],[data-vaultmesh-save-prompt]";
+export const VAULTMESH_UI_SELECTOR = "[data-vaultmesh-autofill],[data-vaultmesh-autofill-trigger]";
+
+const ownedUiHosts = new WeakSet<Element>();
+
+export function registerOwnedUiHost(host: Element): void {
+  ownedUiHosts.add(host);
+}
+
+export function unregisterOwnedUiHost(host: Element): void {
+  ownedUiHosts.delete(host);
+}
+
+export function isOwnedUiNode(node: Node | null | undefined): boolean {
+  let current: Node | null = node ?? null;
+  while (current) {
+    if (current.nodeType === 1) {
+      const element = current as Element;
+      if (ownedUiHosts.has(element) || element.matches(VAULTMESH_UI_SELECTOR)) return true;
+      current = element.parentNode;
+      continue;
+    }
+    if (current.nodeType === 11 && "host" in current) {
+      current = (current as ShadowRoot).host;
+      continue;
+    }
+    current = current.parentNode;
+  }
+  return false;
+}
 
 type ControlMetadata = {
   autocomplete: string[];
@@ -935,13 +963,14 @@ function composedControls(root: ParentNode) {
   const roots: ParentNode[] = [root];
   for (let index = 0; index < roots.length; index += 1) {
     const current = roots[index]!;
+    if (isOwnedUiNode(current)) continue;
     if (current instanceof Element) {
       const ownRoot = accessibleShadowRoot(current);
       if (ownRoot) roots.push(ownRoot);
     }
     controls.push(...current.querySelectorAll<SupportedControl>('input, textarea, select, [contenteditable]:not([contenteditable="false"])'));
     for (const element of current.querySelectorAll<HTMLElement>("*")) {
-      if (element.matches(VAULTMESH_UI_SELECTOR)) continue;
+      if (isOwnedUiNode(element)) continue;
       const shadowRoot = accessibleShadowRoot(element);
       if (shadowRoot) roots.push(shadowRoot);
     }

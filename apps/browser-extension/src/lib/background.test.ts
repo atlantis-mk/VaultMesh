@@ -333,6 +333,17 @@ describe("background locked save capture unlock flow", () => {
   let existingItems: Array<{ id: string; username: string; url?: string | null }>;
   let passwordChanged: boolean;
   let createdWindowIds: number[];
+  let sendMessageCalls: Array<{ tabId: number; message: unknown; options: unknown }>;
+  let sendMessageReply: (tabId: number, message: unknown, options: unknown) => unknown;
+  let tabsUpdateCalls: Array<{ tabId: number; props: unknown }>;
+  let windowsUpdateCalls: Array<{ windowId: number; props: unknown }>;
+  let notificationPerm: "granted" | "denied";
+  let notificationCreateCalls: Array<{ id: string; options: Record<string, unknown> }>;
+  let navCommittedListener: ((details: { tabId: number; frameId: number; url?: string; transitionType?: string; transitionQualifiers?: string[] }) => void) | undefined;
+  let notificationClickListener: ((notificationId: string) => void) | undefined;
+  let disconnectListeners: Array<() => void>;
+  let unlockGate: Promise<void> | null;
+  let listGate: Promise<void> | null;
 
   beforeEach(async () => {
     vi.resetModules();
@@ -346,10 +357,23 @@ describe("background locked save capture unlock flow", () => {
     existingItems = [];
     passwordChanged = true;
     createdWindowIds = [];
+    sendMessageCalls = [];
+    sendMessageReply = () => ({ status: "ignored" });
+    tabsUpdateCalls = [];
+    windowsUpdateCalls = [];
+    notificationPerm = "denied";
+    notificationCreateCalls = [];
+    disconnectListeners = [];
+    unlockGate = null;
+    listGate = null;
 
     const { persistentNativeConnection } = await import("@/lib/native-connection");
     vi.spyOn(persistentNativeConnection, "start").mockImplementation(() => undefined);
     vi.spyOn(persistentNativeConnection, "ensureConnected").mockImplementation(() => undefined);
+    vi.spyOn(persistentNativeConnection, "onDisconnected").mockImplementation((cb) => {
+      disconnectListeners.push(cb);
+      return () => undefined;
+    });
     vi.spyOn(persistentNativeConnection, "request").mockImplementation(async (request) => {
       rpcCalls.push({ operation: request.operation, requestId: request.requestId, input: request.input });
       if (!desktopAvailable) {
@@ -358,6 +382,10 @@ describe("background locked save capture unlock flow", () => {
       if (request.operation === "vault.status") {
         return rpcOk(request.requestId, { unlocked: vaultUnlocked, hasVault: true, itemCount: existingItems.length });
       }
+      if (request.operation === "vault.lock") {
+        vaultUnlocked = false;
+        return rpcOk(request.requestId, { locked: true });
+      }
       if (request.operation === "vault.workspace") {
         return rpcOk(request.requestId, { ...workspaceSnapshot, items: [] });
       }
@@ -365,6 +393,7 @@ describe("background locked save capture unlock flow", () => {
         return rpcOk(request.requestId, { polled: true, boosted: false });
       }
       if (request.operation === "browser.unlock.request") {
+        if (unlockGate) await unlockGate;
         if (unlockOutcome === "unlocked") {
           vaultUnlocked = true;
           return rpcOk(request.requestId, { unlocked: true, status: { unlocked: true, hasVault: true, itemCount: existingItems.length } });
@@ -372,6 +401,7 @@ describe("background locked save capture unlock flow", () => {
         return rpcOk(request.requestId, { unlocked: false });
       }
       if (request.operation === "items.list") {
+        if (listGate) await listGate;
         if (!vaultUnlocked) return rpcErr(request.requestId, "unlock-required", "请先解锁。");
         return rpcOk(request.requestId, existingItems);
       }
@@ -404,17 +434,38 @@ describe("background locked save capture unlock flow", () => {
     };
     mockMethod(browser.tabs, "get", async () => ({ id: 7, active: true, windowId: 1, url: pageUrl } as Browser.tabs.Tab));
     mockMethod(browser.tabs, "query", async () => [{ id: 7, active: true, windowId: 1, url: pageUrl } as Browser.tabs.Tab]);
-    mockMethod(browser.tabs, "sendMessage", async () => ({ status: "ignored" }));
+    mockMethod(browser.tabs, "update", async (tabId: unknown, props: unknown) => {
+      tabsUpdateCalls.push({ tabId: tabId as number, props });
+      return { id: tabId } as Browser.tabs.Tab;
+    });
+    mockMethod(browser.tabs, "sendMessage", async (tabId: unknown, message: unknown, options: unknown) => {
+      sendMessageCalls.push({ tabId: tabId as number, message, options });
+      return sendMessageReply(tabId as number, message, options);
+    });
     mockMethod(browser.windows, "get", async () => ({ id: 1, left: 0, top: 0, width: 1200, height: 800 } as Browser.windows.Window));
+    mockMethod(browser.windows, "update", async (windowId: unknown, props: unknown) => {
+      windowsUpdateCalls.push({ windowId: windowId as number, props });
+      return { id: windowId } as Browser.windows.Window;
+    });
     mockMethod(browser.windows, "create", async () => {
       const id = 100 + createdWindowIds.length;
       createdWindowIds.push(id);
       return { id } as Browser.windows.Window;
     });
     mockMethod(browser.windows, "remove", async () => undefined);
-    mockMethod(browser.notifications, "getPermissionLevel", async () => "denied");
-    mockMethod(browser.notifications, "create", async () => "notif-1");
+    mockMethod(browser.notifications, "getPermissionLevel", async () => notificationPerm);
+    mockMethod(browser.notifications, "create", async (id: unknown, options: unknown) => {
+      notificationCreateCalls.push({ id: id as string, options: options as Record<string, unknown> });
+      return "notif-1";
+    });
     mockMethod(browser.notifications, "clear", async () => true);
+
+    vi.spyOn(browser.webNavigation.onCommitted, "addListener").mockImplementation((cb) => {
+      navCommittedListener = cb as typeof navCommittedListener;
+    });
+    vi.spyOn(browser.notifications.onClicked, "addListener").mockImplementation((cb) => {
+      notificationClickListener = cb as typeof notificationClickListener;
+    });
 
     let capturedListener: MessageListener | undefined;
     vi.spyOn(browser.runtime.onMessage, "addListener").mockImplementation((cb) => {
@@ -523,5 +574,211 @@ describe("background locked save capture unlock flow", () => {
       data: { login: { username: "ada@example.test", password: "secret-password" } },
     }, pageSender);
     expect(queued).toEqual({ status: "account-check-failed", captureId });
+  });
+
+  it("never calls windows.create and enforces two-phase 25s hard / 10s display timers", async () => {
+    vi.setSystemTime(100_000);
+    sendMessageReply = () => ({ status: "hidden", visible: false });
+    const captureId = crypto.randomUUID();
+    const queued = await listener({
+      kind: "vaultmesh.save-capture",
+      captureId,
+      pageUrl,
+      pageContext: "login",
+      data: { login: { username: "ada@example.test", password: "secret-password" } },
+    }, pageSender) as { expiresAt: number };
+
+    expect(createdWindowIds).toEqual([]);
+    expect(queued.expiresAt).toBe(125_000);
+
+    // Still alive at +15s while undisplayed.
+    await vi.advanceTimersByTimeAsync(15_000);
+    const pending = await listener({ kind: "vaultmesh.save-capture-pending", visible: true }, pageSender) as { status: string; expiresAt: number };
+    expect(pending.status).toBe("queued");
+    // Armed 10s window is clamped to hardExpiresAt (125_000).
+    expect(pending.expiresAt).toBe(125_000);
+
+    // Second test with fresh capture shown at +2s -> gets 12_000 (10s display window < 25s hard cap).
+    vi.setSystemTime(200_000);
+    const secondId = crypto.randomUUID();
+    await listener({
+      kind: "vaultmesh.save-capture",
+      captureId: secondId,
+      pageUrl,
+      pageContext: "login",
+      data: { login: { username: "ada@example.test", password: "secret-password" } },
+    }, pageSender);
+    await vi.advanceTimersByTimeAsync(2_000);
+    const shown = await listener({ kind: "vaultmesh.save-capture-pending", visible: true }, pageSender) as { expiresAt: number };
+    expect(shown.expiresAt).toBe(212_000);
+
+    // At +10s after display, background forces dismiss to frameId: 0.
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(sendMessageCalls).toContainEqual({
+      tabId: 7,
+      message: { kind: "vaultmesh.save-capture-dismiss", captureId: secondId, force: true },
+      options: { frameId: 0 },
+    });
+    expect(createdWindowIds).toEqual([]);
+  });
+
+  it("rejects subframe save decisions while allowing cross-origin top-frame recovery on the same tab", async () => {
+    const captureId = crypto.randomUUID();
+    await listener({
+      kind: "vaultmesh.save-capture",
+      captureId,
+      pageUrl,
+      pageContext: "login",
+      data: { login: { username: "ada@example.test", password: "secret-password" } },
+    }, pageSender);
+
+    const subframeSender = { ...pageSender, frameId: 2 };
+    expect(await listener({ kind: "vaultmesh.save-capture-decision", captureId, decision: "save" }, subframeSender)).toEqual({ status: "unsupported-page" });
+
+    const crossOriginTopSender = {
+      ...pageSender,
+      origin: "https://app.other.test",
+      url: "https://app.other.test/dashboard",
+      frameId: 0,
+    };
+    const resumed = await listener({ kind: "vaultmesh.save-capture-pending", visible: true }, crossOriginTopSender) as { status: string; captureId: string };
+    expect(resumed).toMatchObject({ status: "queued", captureId });
+    expect(await listener({ kind: "vaultmesh.save-capture-decision", captureId, decision: "save" }, crossOriginTopSender)).toEqual({ status: "saved" });
+  });
+
+  it("discards pending and preparing captures on typed/back navigation while protecting in-flight saves", async () => {
+    // 1. In-flight preparing capture cancelled by forward_back never enqueues.
+    vaultUnlocked = true;
+    let releaseList!: () => void;
+    listGate = new Promise<void>((resolve) => { releaseList = resolve; });
+    const preparingId = crypto.randomUUID();
+    const preparePromise = listener({
+      kind: "vaultmesh.save-capture",
+      captureId: preparingId,
+      pageUrl,
+      pageContext: "login",
+      data: { login: { username: "ada@example.test", password: "secret-password" } },
+    }, pageSender);
+    await flushMicrotasks();
+    navCommittedListener!({ tabId: 7, frameId: 0, url: "https://example.test/prev", transitionType: "link", transitionQualifiers: ["forward_back"] });
+    releaseList();
+    expect(await preparePromise).toEqual({ status: "discarded", captureId: preparingId });
+    expect(await listener({ kind: "vaultmesh.save-capture-pending", visible: true }, pageSender)).toEqual({ status: "none" });
+
+    // 2. Typed / address-bar navigation discards pending capture.
+    listGate = null;
+    const typedId = crypto.randomUUID();
+    await listener({
+      kind: "vaultmesh.save-capture",
+      captureId: typedId,
+      pageUrl,
+      pageContext: "login",
+      data: { login: { username: "ada@example.test", password: "secret-password" } },
+    }, pageSender);
+    navCommittedListener!({ tabId: 7, frameId: 0, url: "https://unrelated.test/", transitionType: "typed" });
+    expect(await listener({ kind: "vaultmesh.save-capture-pending", visible: true }, pageSender)).toEqual({ status: "none" });
+
+    // 3. In-flight saving capture (awaiting desktop unlock) survives typed navigation and concurrent ignore.
+    vaultUnlocked = false;
+    let releaseUnlock!: () => void;
+    unlockGate = new Promise<void>((resolve) => { releaseUnlock = resolve; });
+    const savingId = crypto.randomUUID();
+    await listener({
+      kind: "vaultmesh.save-capture",
+      captureId: savingId,
+      pageUrl,
+      pageContext: "login",
+      data: { login: { username: "ada@example.test", password: "secret-password" } },
+    }, pageSender);
+    const savingPromise = listener({ kind: "vaultmesh.save-capture-decision", captureId: savingId, decision: "save" }, pageSender);
+    await flushMicrotasks();
+    navCommittedListener!({ tabId: 7, frameId: 0, url: "https://unrelated.test/", transitionType: "typed" });
+    expect(await listener({ kind: "vaultmesh.save-capture-decision", captureId: savingId, decision: "ignore" }, pageSender)).toEqual({ status: "failed" });
+    releaseUnlock();
+    expect(await savingPromise).toEqual({ status: "saved" });
+  });
+
+  it("force-discards all captures and pushes dismiss on lock and native host disconnect", async () => {
+    const firstId = crypto.randomUUID();
+    await listener({
+      kind: "vaultmesh.save-capture",
+      captureId: firstId,
+      pageUrl,
+      pageContext: "login",
+      data: { login: { username: "ada@example.test", password: "secret-password" } },
+    }, pageSender);
+
+    const extSender = { id: browser.runtime.id, url: browser.runtime.getURL("/popup.html") } as Browser.runtime.MessageSender;
+    await listener({ kind: "vaultmesh.desktop-rpc", request: { kind: "vaultmesh.rpc", version: 2, requestId: crypto.randomUUID(), issuedAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 60_000).toISOString(), operation: "vault.lock", input: {} } }, extSender);
+    expect(sendMessageCalls).toContainEqual({
+      tabId: 7,
+      message: { kind: "vaultmesh.save-capture-dismiss", captureId: firstId, force: true },
+      options: { frameId: 0 },
+    });
+    expect(await listener({ kind: "vaultmesh.save-capture-pending", visible: true }, pageSender)).toEqual({ status: "none" });
+
+    const secondId = crypto.randomUUID();
+    await listener({
+      kind: "vaultmesh.save-capture",
+      captureId: secondId,
+      pageUrl,
+      pageContext: "login",
+      data: { login: { username: "ada@example.test", password: "secret-password" } },
+    }, pageSender);
+    for (const cb of disconnectListeners) cb();
+    await flushMicrotasks();
+    expect(sendMessageCalls).toContainEqual({
+      tabId: 7,
+      message: { kind: "vaultmesh.save-capture-dismiss", captureId: secondId, force: true },
+      options: { frameId: 0 },
+    });
+    expect(await listener({ kind: "vaultmesh.save-capture-pending", visible: true }, pageSender)).toEqual({ status: "none" });
+  });
+
+  it("focuses submitting tab on notification click and omits buttons on Firefox", async () => {
+    notificationPerm = "granted";
+    const { PasskeyBrowserFactory } = await import("@/lib/passkey-browser-adapter");
+    vi.spyOn(PasskeyBrowserFactory, "currentTarget").mockReturnValue("firefox");
+    const captureId = crypto.randomUUID();
+    await listener({
+      kind: "vaultmesh.save-capture",
+      captureId,
+      pageUrl,
+      pageContext: "login",
+      data: { login: { username: "ada@example.test", password: "secret-password" } },
+    }, pageSender);
+
+    expect(notificationCreateCalls).toHaveLength(1);
+    expect(notificationCreateCalls[0]!.options).not.toHaveProperty("buttons");
+
+    notificationClickListener!(`vaultmesh-credential-${captureId}`);
+    await flushMicrotasks();
+    expect(windowsUpdateCalls).toContainEqual({ windowId: 1, props: { focused: true } });
+    expect(tabsUpdateCalls).toContainEqual({ tabId: 7, props: { active: true } });
+    expect(sendMessageCalls.some((call) => call.tabId === 7 && (call.message as { kind?: string }).kind === "vaultmesh.save-capture-ready")).toBe(true);
+  });
+
+  it("keeps cross-origin link within 2s of initial display and discards after 2s settled display", async () => {
+    vi.setSystemTime(100_000);
+    sendMessageReply = () => ({ status: "shown", visible: true });
+    const firstId = crypto.randomUUID();
+    await listener({
+      kind: "vaultmesh.save-capture",
+      captureId: firstId,
+      pageUrl,
+      pageContext: "login",
+      data: { login: { username: "ada@example.test", password: "secret-password" } },
+    }, pageSender);
+    await flushMicrotasks();
+
+    // 500ms after display: async fetch -> location.href cross-origin link must survive.
+    await vi.advanceTimersByTimeAsync(500);
+    navCommittedListener!({ tabId: 7, frameId: 0, url: "https://app.other.test/home", transitionType: "link" });
+    expect(await listener({ kind: "vaultmesh.save-capture-pending", visible: true }, pageSender)).toMatchObject({ status: "queued", captureId: firstId });
+
+    // After >= 2s settled display: outbound cross-origin link discards.
+    await vi.advanceTimersByTimeAsync(2_100);
+    navCommittedListener!({ tabId: 7, frameId: 0, url: "https://third-party.test/", transitionType: "link" });
+    expect(await listener({ kind: "vaultmesh.save-capture-pending", visible: true }, pageSender)).toEqual({ status: "none" });
   });
 });
