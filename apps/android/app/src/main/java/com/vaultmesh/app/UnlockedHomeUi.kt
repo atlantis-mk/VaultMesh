@@ -107,14 +107,33 @@ fun UnlockedVaultScreen(
     onDisablePin: () -> Unit,
     onNearby: () -> Unit,
     onLeaveNearby: () -> Unit,
-    nearbyContent: @Composable (Modifier) -> Unit,
+    pauseCleanupNonce: Int = 0,
+    autoLockTimeout: AutoLockTimeout = AutoLockTimeout.DEFAULT,
+    onSelectAutoLockTimeout: (AutoLockTimeout) -> Unit = {},
+    onModalDialogChanged: (Boolean) -> Unit = {},
+    nearbyContent: @Composable (Modifier) -> Unit = {},
 ) {
     var destination by remember { mutableStateOf(HomeDestination.Vault) }
     var selectedCategory by remember { mutableStateOf<VaultSection?>(null) }
     var showCreatePicker by remember { mutableStateOf(false) }
     var showPinSetup by remember { mutableStateOf(false) }
+    var showAutoLockDialog by remember { mutableStateOf(false) }
     var setupPin by remember { mutableStateOf("") }
     var confirmPin by remember { mutableStateOf("") }
+
+    LaunchedEffect(pauseCleanupNonce) {
+        if (pauseCleanupNonce > 0) {
+            setupPin = ""
+            confirmPin = ""
+            showPinSetup = false
+            showCreatePicker = false
+            showAutoLockDialog = false
+        }
+    }
+
+    LaunchedEffect(showCreatePicker, showPinSetup, showAutoLockDialog) {
+        onModalDialogChanged(showCreatePicker || showPinSetup || showAutoLockDialog)
+    }
 
     fun selectCategory(section: VaultSection?) {
         selectedCategory = section
@@ -193,6 +212,10 @@ fun UnlockedVaultScreen(
                     if (pinEnabled) "已启用" else "未启用 · 使用 6 位 PIN",
                     if (pinEnabled) "关闭" else "设置", R.drawable.ic_lock,
                     if (pinEnabled) onDisablePin else ({ showPinSetup = true }), !state.busy)
+                HomeActionRow("离开后自动锁定",
+                    "${autoLockTimeout.label} · 锁屏与退出时立即锁定软件保险库",
+                    "调整", R.drawable.ic_lock,
+                    { showAutoLockDialog = true }, !state.busy)
                 if (BuildConfig.UPDATE_MANIFEST_URL.isNotEmpty()) {
                     HomeGroupTitle("更新")
                     UpdateSettingsCard()
@@ -257,6 +280,36 @@ fun UnlockedVaultScreen(
                 TextButton(onClick = { setupPin = ""; confirmPin = ""; showPinSetup = false }) {
                     Text("取消")
                 }
+            },
+        )
+    }
+    if (showAutoLockDialog) {
+        AlertDialog(
+            onDismissRequest = { showAutoLockDialog = false },
+            title = { Text("离开后自动锁定") },
+            text = {
+                Column {
+                    Text(
+                        "仅控制 VaultMesh 软件锁定，不影响手机正常锁屏；锁屏或关闭应用时始终立即锁定。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    AutoLockTimeout.entries.forEach { option ->
+                        TextButton(
+                            onClick = {
+                                onSelectAutoLockTimeout(option)
+                                showAutoLockDialog = false
+                            },
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(if (option == autoLockTimeout) "✓ ${option.label}" else option.label)
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showAutoLockDialog = false }) { Text("关闭") }
             },
         )
     }

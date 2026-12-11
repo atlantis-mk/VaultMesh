@@ -89,6 +89,17 @@ impl Drop for PeerGuard {
         }
     }
 }
+struct InstanceGuard {
+    active: Arc<Mutex<HashSet<String>>>,
+    instance: String,
+}
+impl Drop for InstanceGuard {
+    fn drop(&mut self) {
+        if let Ok(mut instances) = self.active.lock() {
+            instances.remove(&self.instance);
+        }
+    }
+}
 struct HandshakeGuard(Arc<AtomicUsize>);
 impl Drop for HandshakeGuard {
     fn drop(&mut self) {
@@ -265,7 +276,8 @@ pub(super) fn exchange<R: SyncRuntime>(
     {
         let mut peers = context.active_peers.lock().map_err(|_| ())?;
         if !peers.insert(peer.clone()) {
-            return Err(());
+            // Another healthy session for this peer is already active; drop duplicate silently.
+            return Ok(());
         }
     }
     let _guard = PeerGuard {
@@ -279,6 +291,7 @@ pub(super) fn exchange<R: SyncRuntime>(
     };
     tls.complete_handshake()?;
     context.sessions.bind_peer(&session, &peer)?;
+    let mut _instance_guard: Option<InstanceGuard> = None;
     let result = (|| {
         let initial = route(context, &peer)?;
         let remote: Hello = bootstrap(
@@ -304,6 +317,14 @@ pub(super) fn exchange<R: SyncRuntime>(
         {
             return Err(());
         }
+        {
+            let mut instances = context.active_instances.lock().map_err(|_| ())?;
+            instances.insert(remote.instance.clone());
+        }
+        _instance_guard = Some(InstanceGuard {
+            active: context.active_instances.clone(),
+            instance: remote.instance.clone(),
+        });
         let needs_key = initial.incoming != Some(remote.sending);
         let peer_needs_key = remote.receiving != Some(initial.outgoing);
         if needs_key || peer_needs_key {

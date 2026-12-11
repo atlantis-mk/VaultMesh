@@ -55,6 +55,15 @@ internal fun decodeLanStatus(raw: String): LanStatus? = runCatching {
 private fun validLanRef(ref: String): Boolean = ref.matches(Regex("lan-peer-[a-f0-9]{32}"))
 internal fun shortLanRef(ref: String): String = ref.takeLast(6).uppercase()
 
+internal val TERMINAL_PAIRING_ERRORS = setOf(
+    "code-attempts-exhausted",
+    "identity-changed",
+    "peer-identity-rejected",
+)
+
+internal fun isPairingFailureStatus(status: String): Boolean =
+    status !in setOf("unverified", "connecting", "connected")
+
 internal fun lanStatusLabel(status: String): String = when (status) {
     "connected" -> "已验证连通"
     "connecting" -> "正在安全配对"
@@ -91,8 +100,11 @@ internal fun LanPanelState.withStatus(next: LanStatus): LanPanelState {
         peer == null -> updated.copy(pairingRef = null, codeInput = "", pairingPending = false,
             error = "设备已离开，请重新扫描。")
         peer.status == "connecting" -> updated.copy(pairingPending = true, error = null)
-        peer.status !in setOf("unverified", "connected") -> updated.copy(
+        peer.status in TERMINAL_PAIRING_ERRORS -> updated.copy(
             pairingPending = false, error = lanStatusLabel(peer.status))
+        isPairingFailureStatus(peer.status) ->
+            if (pairingPending || error != null) updated.copy(pairingPending = false, error = lanStatusLabel(peer.status))
+            else updated
         else -> updated
     }
 }
@@ -101,6 +113,7 @@ internal fun LanPanelState.canBeginPairing(): Boolean {
     val current = status ?: return false
     val peer = current.nearby.firstOrNull { it.pairingRef == pairingRef } ?: return false
     return current.discoverable && !busy && !pairingPending && codeInput.matches(Regex("[0-9]{6}")) &&
-        peer.status !in setOf("connecting", "connected", "code-attempts-exhausted", "identity-changed", "peer-identity-rejected") &&
+        peer.status !in setOf("connecting", "connected") &&
+        peer.status !in TERMINAL_PAIRING_ERRORS &&
         current.trusted.none { it.pairingRef == pairingRef }
 }

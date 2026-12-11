@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { ContentMessageSchema, DiscoveryFrameResponseSchema, DiscoveryFrameSchema, FillRequestSchema, PageInformationDetectionResponseSchema, PopupMessageSchema, SaveCapturePendingResponseSchema, SaveCaptureReadyMessageSchema, TotpQrScanResponseSchema } from "./protocol";
+import { ContentMessageSchema, DiscoveryFrameResponseSchema, DiscoveryFrameSchema, FillRequestSchema, PageInformationDetectionResponseSchema, PopupMessageSchema, SaveCaptureDecisionResponseSchema, SaveCapturePendingResponseSchema, SaveCaptureReadyMessageSchema, TotpQrScanResponseSchema } from "./protocol";
 
 describe("browser form discovery protocol", () => {
   it("accepts a content-script response before the background attaches frameId", () => {
@@ -182,5 +182,15 @@ describe("browser form discovery protocol", () => {
     expect(PopupMessageSchema.safeParse({ kind: "vaultmesh.browser-unlock.request" }).success).toBe(true);
     expect(PopupMessageSchema.safeParse({ kind: "vaultmesh.open-unlock" }).success).toBe(true);
     expect(PopupMessageSchema.safeParse({ kind: "vaultmesh.open-popup" }).success).toBe(true);
+    expect(SaveCapturePendingResponseSchema.safeParse({
+      status: "queued",
+      captureId: crypto.randomUUID(),
+      hostname: "example.test",
+      labels: ["登录信息"],
+      update: false,
+      requiresUnlock: true,
+      expiresAt: Date.now() + 10_000,
+    }).success).toBe(true);
+    expect(SaveCaptureDecisionResponseSchema.safeParse({ status: "unchanged" }).success).toBe(true);
   });
 });

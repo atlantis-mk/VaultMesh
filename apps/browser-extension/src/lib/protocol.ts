@@ -363,6 +363,7 @@ export const SaveCaptureQueuedResponseSchema = z.object({
   hostname: boundedText(256),
   labels: z.array(boundedText(64)).min(1).max(5),
   update: z.boolean(),
+  requiresUnlock: z.boolean().optional(),
   expiresAt: z.number().int().positive(),
   actions: z.object({
     login: z.enum(["new", "update"]).optional(),
@@ -385,7 +386,7 @@ export const SaveCaptureReadyMessageSchema = z.object({
 });
 
 export const SaveCaptureDecisionResponseSchema = z.object({
-  status: z.enum(["saved", "discarded", "expired", "failed", "unsupported-page"]),
+  status: z.enum(["saved", "unchanged", "discarded", "expired", "failed", "unsupported-page"]),
 });
 
 export const AutofillAvailabilityResponseSchema = z.object({

@@ -167,7 +167,7 @@ export function startAutofillPage(document: Document, documentId: DocumentIdSour
     const kinds = pendingCaptureKinds.get(captureId);
     pendingCaptureKinds.delete(captureId);
     if (activeCaptureId === captureId) activeCaptureId = null;
-    if (result.status === "saved" && kinds) {
+    if ((result.status === "saved" || result.status === "unchanged") && kinds) {
       if (kinds.state) {
         if (kinds.login) kinds.state.loginEdited = false;
         if (kinds.identity) kinds.state.identityEdited = false;

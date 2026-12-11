@@ -20,6 +20,7 @@ class DeviceAssistService : Service() {
     private var multicast: WifiManager.MulticastLock? = null
     private var receiver: BroadcastReceiver? = null
     private var network: android.net.Network? = null
+    private val notifiedRequestIds = mutableSetOf<String>()
     private val nativeGate = Any()
     @Volatile private var destroyed = false
     override fun onBind(intent: Intent?): IBinder? = null
@@ -62,10 +63,11 @@ class DeviceAssistService : Service() {
                             stopSelf()
                             return@synchronized
                         }
-                        val current = getSystemService(android.net.ConnectivityManager::class.java).activeNetwork
+                        val current = LanSyncService.lanNetwork(this@DeviceAssistService)
                         if (current != network) { VaultNativeBridge.assistStop(); network = current }
-                        val allowed = LanSyncService.networkAllowed(this@DeviceAssistService)
+                        val allowed = current != null
                         val status = runCatching { JSONObject(VaultNativeBridge.assistStatus()) }.getOrNull()
+                        syncRequestNotification(status?.optJSONArray("requests"))
                         val grants = status?.optJSONArray("grants")
                         val phoneEnabled = grants != null && (0 until grants.length()).any { grants.getJSONObject(it).optBoolean("phone") }
                         val smsEnabled = grants != null && (0 until grants.length()).any { grants.getJSONObject(it).optBoolean("sms") }
@@ -120,9 +122,44 @@ class DeviceAssistService : Service() {
         } catch (_: RuntimeException) { state = "系统禁止自动接收短信，可手动交付" }
     }
     private fun releaseMulticast() { multicast?.let { runCatching { if (it.isHeld) it.release() } }; multicast = null }
+    private fun syncRequestNotification(requests: org.json.JSONArray?) {
+        val manager = getSystemService(NotificationManager::class.java) ?: return
+        val ids = if (requests == null) emptySet() else buildSet {
+            for (i in 0 until requests.length()) {
+                requests.optJSONObject(i)?.optString("id")?.takeIf(String::isNotBlank)?.let(::add)
+            }
+        }
+        if (ids.isEmpty()) {
+            notifiedRequestIds.clear()
+            manager.cancel(REQUEST_NOTIFICATION_ID)
+            return
+        }
+        val hasNew = ids.any { it !in notifiedRequestIds }
+        notifiedRequestIds.retainAll(ids)
+        notifiedRequestIds.addAll(ids)
+        if (!hasNew) return
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) return
+        manager.createNotificationChannel(NotificationChannel(REQUEST_CHANNEL, "填充协助请求", NotificationManager.IMPORTANCE_DEFAULT))
+        val open = PendingIntent.getActivity(this, 23, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+        val requestAlert = Notification.Builder(this, REQUEST_CHANNEL)
+            .setSmallIcon(R.drawable.ic_nav_devices)
+            .setContentTitle("VaultMesh 收到验证码填充请求")
+            .setContentText("点击打开应用查看并手动交付")
+            .setContentIntent(open)
+            .setAutoCancel(true)
+            .setVisibility(Notification.VISIBILITY_PRIVATE)
+            .build()
+        runCatching { manager.notify(REQUEST_NOTIFICATION_ID, requestAlert) }
+    }
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        (application as? VaultApplication)?.lockController?.onTaskOrActivityDestroyed(isChangingConfigurations = false)
+        super.onTaskRemoved(rootIntent)
+    }
     override fun onDestroy() {
         destroyed = true; scope.cancel()
         synchronized(nativeGate) { updateReceiver(false); VaultNativeBridge.assistStop(); releaseMulticast() }
+        notifiedRequestIds.clear()
+        getSystemService(NotificationManager::class.java)?.cancel(REQUEST_NOTIFICATION_ID)
         running = false
         if (!enabled(this)) state = "互通已关闭"
         else if (state == "互通服务运行中") state = "互通已开启，等待恢复"
@@ -130,6 +167,8 @@ class DeviceAssistService : Service() {
     }
     companion object {
         private const val CHANNEL = "device-assist"
+        private const val REQUEST_CHANNEL = "device-assist-requests"
+        private const val REQUEST_NOTIFICATION_ID = 109
         private const val STOP = "com.vaultmesh.app.STOP_DEVICE_ASSIST"
         @Volatile var running = false; private set
         @Volatile var state = "互通已关闭"; private set

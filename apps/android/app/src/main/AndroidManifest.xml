@@ -16,6 +16,7 @@
     <!-- Resolve only the requesting app's signing identity; never enumerate installed apps. -->
     <uses-permission android:name="android.permission.QUERY_ALL_PACKAGES" tools:ignore="QueryAllPackagesPermission" />
     <application
+        android:name=".VaultApplication"
         android:allowBackup="false"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:fullBackupContent="false"

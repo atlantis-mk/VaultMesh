@@ -61,4 +61,21 @@ class LanPairingStateTest {
         assertEquals("", cleared.labelInput)
         assertNull(cleared.error)
     }
+
+    @Test fun reopenedDialogDoesNotReinjectPreviousRetryableErrorUntilNextAttempt() {
+        val failed = LanPanelState(status = status(), pairingRef = ref, pairingPending = true)
+            .withStatus(status("transport-failed"))
+        assertEquals("无法建立安全连接", failed.error)
+
+        // Closing and reopening dialog before a new begin keeps error null across polls.
+        val reopened = failed.clearAction().copy(pairingRef = ref)
+            .withStatus(status("transport-failed"))
+        assertNull(reopened.error)
+        assertTrue(reopened.copy(codeInput = "123456").canBeginPairing())
+
+        // Terminal errors are still surfaced immediately so the user can cancel pairing.
+        val exhausted = reopened.withStatus(status("code-attempts-exhausted"))
+        assertEquals("对方尝试次数已用完", exhausted.error)
+        assertFalse(exhausted.copy(codeInput = "123456").canBeginPairing())
+    }
 }

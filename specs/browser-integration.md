@@ -154,6 +154,8 @@ Capture 与生成填充必须复用局部表单归属，包含 `form=` 关联控
 
 同一 capture 从 popup、通知和独立确认窗口并发确认时必须共享一次正在进行的保存；完成或失败后清除该请求引用。过期、已消费或已取消的 capture 不得重新执行 mutation。
 
+当浏览器会话处于锁定状态且页面提交捕获到可保存数据时，扩展可以在内存中暂存该次捕获并正常展示 Save/Ignore 保存提示（含 `requiresUnlock` 标识），不得因尚未解锁而在入队前直接报错禁用保存按钮；用户点击保存后，必须暂停超时自动忽略计时并通过 `browser.unlock.request` 唤起桌面统一解锁窗口，解锁完成后再执行完整已有项目核对与去重路由后写入（相同内容返回 `unchanged` 不重复创建；解锁取消、超时、断连或核对失败必须 fail closed 并清除内存捕获数据）。
+
 插件从网页识别出的 developer/service secret 只有在用户确认后才可以通过 desktop privileged operation 写入加密 Vault，创建时 `masterPasswordReprompt` 必须默认为 `false`；用户可以在项目编辑器中显式开启二次验证，既有项目不得被改写。
 
 ## Authenticator QR capture

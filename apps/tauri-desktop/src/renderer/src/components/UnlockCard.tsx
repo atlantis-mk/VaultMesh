@@ -25,6 +25,7 @@ export interface UnlockCardProps {
   bridge: PlatformAuthBridgeAdapter;
   hasVault: boolean;
   unlockRef?: string;
+  focusTrigger?: number;
   request?: UnlockWindowRequest | null;
   pin: { enabled: boolean; locked: boolean; remainingAttempts: number } | null;
   biometric: { available: boolean; enabled: boolean; kind: 'touchId' | null } | null;
@@ -45,6 +46,7 @@ export function UnlockCard({
   bridge,
   hasVault,
   unlockRef = surface.kind,
+  focusTrigger = 0,
   request,
   pin,
   biometric,
@@ -106,6 +108,33 @@ export function UnlockCard({
   const showRetryTouchId = embeddedBiometricActive
     && (authentication.status === 'failed' || authentication.status === 'paused');
   const hasAgentScope = Boolean(surface.showAgentScopeSwitch && agentScope);
+
+  useEffect(() => {
+    if (!hasVault || effectiveBusy) return;
+    const targetId = pinPreferred ? surface.pinInputId : surface.passwordInputId;
+    const focusPrimaryInput = () => {
+      const target = document.getElementById(targetId)
+        ?? cardRef.current?.querySelector<HTMLInputElement>('input:not([disabled])');
+      if (target instanceof HTMLInputElement && !target.disabled) {
+        target.focus({ preventScroll: true });
+      }
+    };
+    let frameId = 0;
+    const scheduleFocus = () => {
+      if (typeof requestAnimationFrame === 'function') {
+        cancelAnimationFrame(frameId);
+        frameId = requestAnimationFrame(focusPrimaryInput);
+      } else {
+        focusPrimaryInput();
+      }
+    };
+    scheduleFocus();
+    window.addEventListener('focus', scheduleFocus);
+    return () => {
+      cancelAnimationFrame(frameId);
+      window.removeEventListener('focus', scheduleFocus);
+    };
+  }, [unlockRef, surface.kind, surface.pinInputId, surface.passwordInputId, pinPreferred, hasVault, effectiveBusy, focusTrigger]);
 
   useEffect(() => {
     const element = cardRef.current;

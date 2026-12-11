@@ -294,12 +294,13 @@ export function PopupApp({ initialWorkspace = null }: { initialWorkspace?: Initi
       setSaveCaptureClock(saveCaptureCountdown(0));
       return;
     }
+    if (saveCaptureBusy) return;
     const updateCountdown = () => setSaveCaptureClock(saveCaptureCountdown(saveCapturePrompt.expiresAt));
     updateCountdown();
     const countdown = setInterval(updateCountdown, 100);
     const timeout = setTimeout(() => void decideSaveCapture("ignore"), Math.max(0, saveCapturePrompt.expiresAt - Date.now()));
     return () => { clearInterval(countdown); clearTimeout(timeout); };
-  }, [saveCapturePrompt?.captureId, saveCapturePrompt?.expiresAt]);
+  }, [saveCapturePrompt?.captureId, saveCapturePrompt?.expiresAt, saveCaptureBusy]);
 
   useEffect(() => {
     if (desktopState !== "ready" || activeTab !== "vault") {
@@ -528,7 +529,7 @@ export function PopupApp({ initialWorkspace = null }: { initialWorkspace?: Initi
       captureId,
       decision,
     }).catch(() => null));
-    if (response.success && ["saved", "discarded", "expired"].includes(response.data.status)) {
+    if (response.success && ["saved", "unchanged", "discarded", "expired"].includes(response.data.status)) {
       setSaveCapturePrompt(null);
       setSaveCaptureBusy(false);
       window.close();
@@ -810,7 +811,11 @@ export function PopupApp({ initialWorkspace = null }: { initialWorkspace?: Initi
               <div className="space-y-1">
                 <h2 id="save-capture-popup-title" className="text-lg font-semibold">{saveCapturePromptTitle(saveCapturePrompt)}</h2>
                 <p className="text-sm text-muted-foreground">{saveCapturePrompt.hostname} · {saveCapturePrompt.labels.join("、")}</p>
-                <p className="text-sm text-muted-foreground">请在 {saveCaptureClock.seconds} 秒内确认；未确认不会写入保险库。</p>
+                <p className="text-sm text-muted-foreground">
+                  {saveCapturePrompt.requiresUnlock
+                    ? (saveCaptureBusy ? "正在等待解锁 VaultMesh…" : `点击保存后将请求解锁 VaultMesh；请在 ${saveCaptureClock.seconds} 秒内确认。`)
+                    : `请在 ${saveCaptureClock.seconds} 秒内确认；未确认不会写入保险库。`}
+                </p>
               </div>
               <div className="h-1 overflow-hidden rounded-full bg-muted" aria-hidden="true"><div className="h-full origin-left bg-primary transition-transform duration-100 ease-linear" style={{ transform: `scaleX(${saveCaptureClock.progress})` }} /></div>
               <ToastMessage id="save-capture-error" message={saveCaptureError} variant="error" />

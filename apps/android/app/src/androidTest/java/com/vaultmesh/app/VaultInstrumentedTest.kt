@@ -163,46 +163,54 @@ class VaultInstrumentedTest {
     }
 
     @Test
-    fun activityProtectsWindowAndOnStopLocksNativeSession() {
+    fun activityProtectsWindowAndOnStopLocksWithImmediateTimeout() {
         withTestDirectory("lifecycle") { directory ->
-            ActivityScenario.launch(MainActivity::class.java).use { scenario ->
-                scenario.onActivity { activity ->
-                    val flags = activity.window.attributes.flags
-                    assertTrue(flags and WindowManager.LayoutParams.FLAG_SECURE != 0)
-                    assertEquals("ok", VaultNativeBridge.initialize(directory.absolutePath))
-                    assertEquals("ok", VaultNativeBridge.create(TEST_PASSWORD))
-                    assertEquals("unlocked", VaultNativeBridge.status())
-                }
+            val targetContext = InstrumentationRegistry.getInstrumentation().targetContext
+            AutoLockPolicyStore.writeTimeout(targetContext, AutoLockTimeout.IMMEDIATE)
+            try {
+                ActivityScenario.launch(MainActivity::class.java).use { scenario ->
+                    scenario.onActivity { activity ->
+                        val flags = activity.window.attributes.flags
+                        assertTrue(flags and WindowManager.LayoutParams.FLAG_SECURE != 0)
+                        assertEquals("ok", VaultNativeBridge.initialize(directory.absolutePath))
+                        assertEquals("ok", VaultNativeBridge.create(TEST_PASSWORD))
+                        assertEquals("unlocked", VaultNativeBridge.status())
+                    }
 
-                scenario.moveToState(Lifecycle.State.CREATED)
-                InstrumentationRegistry.getInstrumentation().waitForIdleSync()
-                scenario.moveToState(Lifecycle.State.RESUMED)
-                scenario.onActivity {
-                    assertEquals("locked", awaitStatus("locked"))
+                    scenario.moveToState(Lifecycle.State.CREATED)
+                    InstrumentationRegistry.getInstrumentation().waitForIdleSync()
+                    scenario.moveToState(Lifecycle.State.RESUMED)
+                    scenario.onActivity {
+                        assertEquals("locked", awaitStatus("locked"))
+                    }
                 }
+            } finally {
+                AutoLockPolicyStore.writeTimeout(targetContext, AutoLockTimeout.DEFAULT)
             }
         }
     }
 
     @Test
-    fun pausedActivityLocksNativeSessionBeforeStop() {
+    fun pausedActivityPreservesSessionButClearsTransientPlaintextUi() {
         withTestDirectory("pause-lock") { directory ->
             ActivityScenario.launch(MainActivity::class.java).use { scenario ->
                 scenario.onActivity { activity ->
                     assertEquals("ok", VaultNativeBridge.initialize(directory.absolutePath))
                     assertEquals("ok", VaultNativeBridge.create(TEST_PASSWORD))
-                    ViewModelProvider(activity)[VaultViewModel::class.java].refresh()
+                    val vm = ViewModelProvider(activity)[VaultViewModel::class.java]
+                    vm.refresh()
+                    vm.beginGenerator()
                 }
                 awaitUiIdle(scenario)
                 assertEquals("unlocked", VaultNativeBridge.status())
                 scenario.moveToState(Lifecycle.State.STARTED)
-                assertEquals("locked", VaultNativeBridge.status())
-                scenario.moveToState(Lifecycle.State.RESUMED)
+                assertEquals("unlocked", VaultNativeBridge.status())
                 scenario.onActivity { activity ->
                     val state = ViewModelProvider(activity)[VaultViewModel::class.java].state.value
-                    assertEquals("locked", state.status)
-                    assertTrue(state.logins.isEmpty())
+                    assertEquals("unlocked", state.status)
+                    assertEquals(null, state.generator)
                 }
+                scenario.moveToState(Lifecycle.State.RESUMED)
             }
         }
     }
@@ -216,7 +224,9 @@ class VaultInstrumentedTest {
                 scenario.onActivity { activity ->
                     assertEquals("ok", VaultNativeBridge.initialize(directory.absolutePath))
                     assertEquals("ok", VaultNativeBridge.create(TEST_PASSWORD))
-                    ViewModelProvider(activity)[VaultViewModel::class.java].refresh()
+                    val vm = ViewModelProvider(activity)[VaultViewModel::class.java]
+                    vm.refresh()
+                    vm.lock()
                 }
                 awaitUiIdle(scenario)
                 val device = UiDevice.getInstance(InstrumentationRegistry.getInstrumentation())

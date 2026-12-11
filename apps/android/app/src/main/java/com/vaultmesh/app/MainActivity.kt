@@ -1,10 +1,9 @@
 package com.vaultmesh.app
 
 import android.Manifest
+import android.app.KeyguardManager
 import android.content.Context
 import android.content.pm.PackageManager
-import android.net.ConnectivityManager
-import android.net.NetworkCapabilities
 import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
@@ -60,6 +59,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -132,6 +132,66 @@ class MainActivity : FragmentActivity() {
     private var syncPollJob: Job? = null
     private var syncActionBusy by mutableStateOf(false)
     private var lastSyncGeneration = 0L
+    private var autoLockTimeout by mutableStateOf(AutoLockTimeout.DEFAULT)
+    private var pauseCleanupNonce by mutableIntStateOf(0)
+    private var homeModalOpen by mutableStateOf(false)
+    private var pinEnrollmentGeneration = 0L
+    private var restoreLaunchToken = 0L
+    private var backupImportLaunching = false
+    private var preservePendingRecoveryAcrossTimeout = false
+    private var shouldReopenDevicesOnUnlockedReturn = false
+    private var vpnDiagnostics by mutableStateOf(LanVpnDiagnostics())
+    private val appController: VaultLockController?
+        get() = (application as? VaultApplication)?.lockController
+    private val lockControllerListener: () -> Unit = { handleExternalLock() }
+
+    private fun hasActiveInAppModal(): Boolean {
+        val state = viewModel.state.value
+        val lanDialog = lanPanel?.let {
+            it.pairingRef != null || it.renameRef != null || it.revokeRef != null
+        } == true
+        return homeModalOpen ||
+            biometricFlow != null ||
+            lanDialog ||
+            syncConflicts != null ||
+            showRecoveryDeleteCandidate() ||
+            state.editor != null ||
+            state.otherDraft != null ||
+            state.passwordRotation != null ||
+            state.protectedCopy != null ||
+            state.protectedReveal != null ||
+            state.totp != null ||
+            state.recovery != null ||
+            state.restorePassword != null ||
+            state.health != null ||
+            state.generator != null ||
+            state.history != null ||
+            state.restoreRevisionCandidate != null ||
+            state.confirmClearHistory ||
+            state.otherDeleteCandidate != null ||
+            state.otherPurgeCandidate != null ||
+            state.confirmOtherEmptyTrash ||
+            state.deleteCandidate != null ||
+            state.purgeCandidate != null ||
+            state.confirmEmptyTrash
+    }
+
+    private fun showRecoveryDeleteCandidate(): Boolean = recoveryDeleteCandidate != null
+
+    private fun selectAutoLockTimeout(timeout: AutoLockTimeout) {
+        AutoLockPolicyStore.writeTimeout(this, timeout)
+        autoLockTimeout = timeout
+    }
+
+    private fun handleExternalLock() {
+        val clearBackup = !backupImportLaunching
+        viewModel.lock(clearBackupImport = clearBackup)
+        runOnUiThread {
+            if (!isDestroyed) {
+                resetMainUiAfterLock(preserveExternalDocumentReturn = preservePendingRecoveryAcrossTimeout)
+            }
+        }
+    }
 
     private fun runSyncAction(action: () -> String) {
         if (syncActionBusy || viewModel.state.value.status != "unlocked") return
@@ -176,14 +236,16 @@ class MainActivity : FragmentActivity() {
     override fun onResume() {
         super.onResume()
         unlockForegroundReady = true
+        appController?.checkMultiWindowFocusExpiry(isInMultiWindowMode, hasWindowFocus(), hasActiveInAppModal())
         // Permission sheets can pause/resume without another onStart.
-        if (!pinStatusReady) refreshPinStatus()
+        if (viewModel.state.value.status != "unlocked" && !pinStatusReady) refreshPinStatus()
         syncPollJob?.cancel()
         syncPollJob = lifecycleScope.launch {
             while (isActive) {
                 val generation = foregroundGeneration
                 DeviceAssistService.startIfEnabled(this@MainActivity)
                 if (viewModel.state.value.status == "unlocked") {
+                    vpnDiagnostics = LanNetworkDiagnostics.inspect(this@MainActivity)
                     val needed = withContext(Dispatchers.IO) { VaultNativeBridge.syncNeeded() }
                     if (generation != foregroundGeneration) break
                     if (needed == "yes" && LanSyncService.networkAllowed(this@MainActivity)) LanSyncService.start(this@MainActivity)
@@ -412,12 +474,13 @@ class MainActivity : FragmentActivity() {
         if (viewModel.state.value.status != "unlocked" || viewModel.state.value.busy) return
         pinEnrollmentPending = true
         val generation = foregroundGeneration
+        val enrollmentGen = pinEnrollmentGeneration
         lifecycleScope.launch {
             val secret = withContext(Dispatchers.IO) { pinUnlock.enroll() }
-            if (generation != foregroundGeneration || secret == null) {
+            if (generation != foregroundGeneration || enrollmentGen != pinEnrollmentGeneration || secret == null) {
                 withContext(Dispatchers.IO) { runCatching { pinUnlock.disableLocal() } }
                 pinEnrollmentPending = false
-                if (generation == foregroundGeneration) viewModel.reportPinFailure()
+                if (generation == foregroundGeneration && enrollmentGen == pinEnrollmentGeneration) viewModel.reportPinFailure()
                 return@launch
             }
             if (viewModel.state.value.status != "unlocked" || viewModel.state.value.busy) {
@@ -499,15 +562,20 @@ class MainActivity : FragmentActivity() {
         ActivityResultContracts.OpenDocument(),
     ) { uri ->
         if (uri == null) return@registerForActivityResult
-        val generation = foregroundGeneration
+        backupImportLaunching = true
+        val token = restoreLaunchToken
         lifecycleScope.launch {
-            val result = withContext(Dispatchers.IO) { backupDocuments.importFrom(uri) }
-            if (generation != foregroundGeneration || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
-                backupDocuments.clearImport()
-                return@launch
+            try {
+                val result = withContext(Dispatchers.IO) { backupDocuments.importFrom(uri) }
+                if (token != restoreLaunchToken || !lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                    backupDocuments.clearImport()
+                    return@launch
+                }
+                if (result == "ok") viewModel.beginRestoreFromStage()
+                else viewModel.reportDocumentFailure()
+            } finally {
+                backupImportLaunching = false
             }
-            if (result == "ok") viewModel.beginRestoreFromStage()
-            else viewModel.reportDocumentFailure()
         }
     }
     private val openRecoveryDocument = registerForActivityResult(
@@ -517,6 +585,7 @@ class MainActivity : FragmentActivity() {
         recoveryPickerTarget = null
         if (target != null && uri?.scheme == "content") {
             pendingRecoveryImport = target to uri
+            preservePendingRecoveryAcrossTimeout = true
             if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED) &&
                 viewModel.state.value.status == "unlocked" && !viewModel.state.value.busy) {
                 resumeRecoveryFileImport()
@@ -541,6 +610,7 @@ class MainActivity : FragmentActivity() {
     private fun resumeRecoveryFileImport() {
         val (itemId, uri) = pendingRecoveryImport ?: return
         pendingRecoveryImport = null
+        preservePendingRecoveryAcrossTimeout = false
         val generation = foregroundGeneration
         val importToken = viewModel.recoveryImportToken()
         lifecycleScope.launch {
@@ -603,6 +673,7 @@ class MainActivity : FragmentActivity() {
     }
 
     private fun startRestore() {
+        restoreLaunchToken += 1
         try {
             openBackupDocument.launch(arrayOf("application/octet-stream"))
         } catch (_: RuntimeException) {
@@ -615,18 +686,7 @@ class MainActivity : FragmentActivity() {
         lanMulticastLock = null
     }
 
-    private fun localNetworkAllowed(): Boolean {
-        if (Build.VERSION.SDK_INT >= 37 &&
-            ContextCompat.checkSelfPermission(this, Manifest.permission.ACCESS_LOCAL_NETWORK) != PackageManager.PERMISSION_GRANTED) {
-            return false
-        }
-        val manager = getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager ?: return false
-        return manager.allNetworks.any { network ->
-            val capabilities = manager.getNetworkCapabilities(network)
-            capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true ||
-                capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true
-        }
-    }
+    private fun localNetworkAllowed(): Boolean = LanSyncService.networkAllowed(this)
 
     private fun closeLanPanel() {
         synchronized(lanNativeLock) {
@@ -820,6 +880,13 @@ class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
+        val app = application as? VaultApplication
+        val count = app?.activeMainActivities?.incrementAndGet() ?: 1
+        autoLockTimeout = AutoLockPolicyStore.readTimeout(this)
+        if (savedInstanceState == null) {
+            app?.lockController?.onColdActivityCreate(count, savedInstanceNull = true)
+        }
+        app?.lockController?.registerListener(lockControllerListener)
         backupDocuments.clearStaleStages()
         viewModel.cancelRestore()
         check(VaultNativeBridge.initialize(filesDir.absolutePath) == "ok")
@@ -862,7 +929,8 @@ class MainActivity : FragmentActivity() {
                                         LanSyncPeerSettings(syncUi, peer, syncActionBusy,
                                             { ref, enabled -> runSyncAction { VaultNativeBridge.syncSetEnabled(ref, enabled) } }, syncError)
                                         DeviceAssistPanel(lanPanel?.status?.trusted.orEmpty(), settingsPeer = peer)
-                                    })
+                                    },
+                                    vpnDiagnostics = vpnDiagnostics)
                                 syncConflicts?.let { conflicts ->
                                     SyncConflictDialog(conflicts,
                                         { id -> runSyncAction { VaultNativeBridge.syncRestoreConflict(id) } },
@@ -872,7 +940,8 @@ class MainActivity : FragmentActivity() {
                             },
                             ::startRecoveryFileImport, ::resumeRecoveryFileImport,
                             ::recoveryCodesSaved, ::closeRecoveryEditor, recoveryDeleteCandidate != null,
-                            ::confirmRecoverySourceDelete, { recoveryDeleteCandidate = null })
+                            ::confirmRecoverySourceDelete, { recoveryDeleteCandidate = null },
+                            pauseCleanupNonce, autoLockTimeout, ::selectAutoLockTimeout, { homeModalOpen = it })
                         AndroidUpdateAutoCheck()
                     }
                 }
@@ -881,16 +950,25 @@ class MainActivity : FragmentActivity() {
     }
 
     override fun onStart() {
+        val keyguard = getSystemService(KeyguardManager::class.java)
+        val lockedByPolicy = appController?.enforceLockBeforeForeground(keyguard?.isDeviceLocked == true) == true
         super.onStart()
-        // A visible permission overlay does not start a new automatic prompt visit.
-        foregroundVisit += 1
-        biometricEnabled = biometricUnlock.enabled()
-        pinStatusReady = false
-        viewModel.refresh()
+        autoLockTimeout = AutoLockPolicyStore.readTimeout(this)
+        if (lockedByPolicy || viewModel.state.value.status != "unlocked") {
+            // A visible permission overlay does not start a new automatic prompt visit.
+            foregroundVisit += 1
+            biometricEnabled = biometricUnlock.enabled()
+            pinStatusReady = false
+            viewModel.refresh()
+        } else if (shouldReopenDevicesOnUnlockedReturn) {
+            shouldReopenDevicesOnUnlockedReturn = false
+            openLanPanel()
+        }
     }
 
-    private fun lockForLeavingForeground() {
+    private fun resetMainUiAfterLock(preserveExternalDocumentReturn: Boolean) {
         foregroundGeneration += 1
+        pinEnrollmentGeneration += 1
         unlockForegroundReady = false
         unlockMethod = UnlockMethod.BiometricPending
         syncPollJob?.cancel()
@@ -909,20 +987,65 @@ class MainActivity : FragmentActivity() {
         }
         recoverySource = null
         recoveryDeleteCandidate = null
-        if (recoveryPickerTarget == null) pendingRecoveryImport = null
-        viewModel.lock()
+        shouldReopenDevicesOnUnlockedReturn = false
+        if (!preserveExternalDocumentReturn && recoveryPickerTarget == null) pendingRecoveryImport = null
     }
 
     override fun onPause() {
-        lockForLeavingForeground()
+        pauseCleanupNonce += 1
+        pinEnrollmentGeneration += 1
+        if (pinEnrollmentPending) {
+            lifecycleScope.launch(Dispatchers.IO) { runCatching { pinUnlock.disableLocal() } }
+            pinEnrollmentPending = false
+        }
+        recoverySource = null
+        recoveryDeleteCandidate = null
+        viewModel.clearSensitiveTransientUi()
         super.onPause()
     }
 
     override fun onStop() {
-        // Android can skip a visible stop during a rapid pause/resume transition.
-        // Keep this as an idempotent fallback for any stop not preceded by pause.
-        lockForLeavingForeground()
+        if (!isChangingConfigurations) {
+            if (lanPanel != null) {
+                shouldReopenDevicesOnUnlockedReturn = viewModel.state.value.status == "unlocked"
+                closeLanPanel()
+            }
+            biometricPrompt?.cancelAuthentication()
+            clearBiometricPending()
+            val scope = (application as? VaultApplication)?.appScope ?: lifecycleScope
+            appController?.onActivityBackgrounded(isChangingConfigurations = false, scope = scope)
+        }
         super.onStop()
+    }
+
+    override fun onDestroy() {
+        val app = application as? VaultApplication
+        app?.lockController?.unregisterListener(lockControllerListener)
+        if (!isChangingConfigurations) {
+            restoreLaunchToken += 1
+            pendingRecoveryImport = null
+            preservePendingRecoveryAcrossTimeout = false
+            app?.lockController?.onTaskOrActivityDestroyed(isChangingConfigurations = false)
+                ?: viewModel.lock()
+        }
+        app?.activeMainActivities?.decrementAndGet()
+        super.onDestroy()
+    }
+
+    override fun onUserInteraction() {
+        super.onUserInteraction()
+        appController?.onUserInteraction()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        val scope = (application as? VaultApplication)?.appScope ?: lifecycleScope
+        appController?.onWindowFocusChanged(
+            hasFocus = hasFocus,
+            isInMultiWindowMode = isInMultiWindowMode,
+            hasInAppModal = hasActiveInAppModal(),
+            scope = scope,
+        )
     }
 }
 
@@ -956,6 +1079,10 @@ private fun VaultScreen(
     showRecoveryDelete: Boolean,
     onDeleteRecoverySource: () -> Unit,
     onKeepRecoverySource: () -> Unit,
+    pauseCleanupNonce: Int = 0,
+    autoLockTimeout: AutoLockTimeout = AutoLockTimeout.DEFAULT,
+    onSelectAutoLockTimeout: (AutoLockTimeout) -> Unit = {},
+    onModalDialogChanged: (Boolean) -> Unit = {},
 ) {
     val state by viewModel.state.collectAsStateWithLifecycle()
     LaunchedEffect(state.status, state.busy, biometricEnabled, unlockForegroundReady, pinStatusReady) {
@@ -975,7 +1102,11 @@ private fun VaultScreen(
             state.loadingPhase != null -> VaultLoadingScreen(state.loadingPhase)
             state.status == "unlocked" -> UnlockedVaultScreen(state, viewModel, onBackup, onRestore,
                 biometricEnabled, onEnableBiometric, onDisableBiometric,
-                pinStatus.enabled, onEnablePin, onDisablePin, onNearby, onLocked, nearbyContent)
+                pinStatus.enabled, onEnablePin, onDisablePin, onNearby, onLocked,
+                pauseCleanupNonce = pauseCleanupNonce, autoLockTimeout = autoLockTimeout,
+                onSelectAutoLockTimeout = onSelectAutoLockTimeout,
+                onModalDialogChanged = onModalDialogChanged,
+                nearbyContent = nearbyContent)
             else -> LockedVaultScreen(state, viewModel, onRestore, biometricEnabled, unlockMethod,
                 onSelectUnlockMethod, pinStatus, pinDraft, onPinDigit, onPinDelete)
         }

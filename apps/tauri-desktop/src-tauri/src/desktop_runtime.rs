@@ -837,11 +837,8 @@ pub(super) fn show_main_window(app: &AppHandle) {
     let Ok(window) = get_or_build_main_window(app) else {
         return;
     };
-    #[cfg(target_os = "macos")]
-    let _ = app.set_dock_visibility(true);
-    let _ = window.unminimize();
-    let _ = window.show();
-    let _ = window.set_focus();
+    crate::window_layout_adapter::WindowChromeFactory::create()
+        .activate_and_focus_window(app, &window);
 }
 
 #[cfg(target_os = "macos")]

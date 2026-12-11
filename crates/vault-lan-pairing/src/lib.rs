@@ -2,7 +2,7 @@
 use std::{
     collections::{HashMap, HashSet},
     io::{Read, Write},
-    net::{IpAddr, SocketAddr, SocketAddrV6, TcpListener, TcpStream},
+    net::{IpAddr, SocketAddr, TcpListener, TcpStream},
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
@@ -16,9 +16,7 @@ use std::{
 use atomic_write_file::OpenOptions as AtomicOpenOptions;
 use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use hmac::{Hmac, Mac};
-use mdns_sd::{
-    IfKind, IfPredicate, ScopedIp, ServiceDaemon, ServiceEvent, ServiceInfo, TxtProperties,
-};
+use mdns_sd::{ServiceDaemon, ServiceEvent, ServiceInfo, TxtProperties};
 use rand_core::{OsRng, RngCore};
 use rcgen::{CertifiedKey, generate_simple_self_signed};
 use rustls::{
@@ -627,6 +625,7 @@ impl TlsStream {
     }
 }
 
+mod interface_policy;
 #[cfg(feature = "sync")]
 #[path = "lan_sync.rs"]
 mod sync_transport;
@@ -762,14 +761,12 @@ impl LanPairingService {
         let mut info = ServiceInfo::new(SERVICE_TYPE, &instance, &hostname, "", port, &props[..])
             .map_err(|_| "无法启动局域网发现。")?
             .enable_addr_auto();
-        info.set_interfaces(vec![IfKind::Predicate(IfPredicate::new(
-            move |interface| {
-                usable_interface_address(interface.ip())
-                    && (!listener_ipv4_only || interface.ip().is_ipv4())
-            },
-        ))]);
+        info.set_interfaces(vec![interface_policy::advertising_predicate(
+            listener_ipv4_only,
+        )]);
         let fullname = info.get_fullname().to_owned();
-        let daemon = ServiceDaemon::new().map_err(|_| "无法启动局域网发现。")?;
+        let daemon = interface_policy::daemon_for_lan()
+            .map_err(|_| "无法启动局域网发现。".to_owned())?;
         if daemon.register(info).is_err() {
             shutdown_daemon(&daemon);
             return Err("无法启动局域网发现。".into());
@@ -895,13 +892,15 @@ impl LanPairingService {
         if let Some(active) = &self.active {
             active.sessions.shutdown_peer(reference);
         }
-        if let Some((instance, device)) = self
-            .nearby
-            .iter_mut()
-            .find(|(_, device)| device.pairing_ref == reference)
-        {
-            device.pairing_ref = format!("lan-peer-{instance}");
-            device.status = "unverified";
+        for (instance, device) in self.nearby.iter_mut() {
+            if device.pairing_ref == reference
+                || matches!(device.status, "identity-changed" | "peer-identity-rejected")
+            {
+                let ephemeral_ref = format!("lan-peer-{instance}");
+                device.pairing_ref = ephemeral_ref.clone();
+                device.status = "unverified";
+                self.auto_attempted.remove(&ephemeral_ref);
+            }
         }
         Ok(())
     }
@@ -1001,33 +1000,14 @@ impl LanPairingService {
             if a.endpoints.len() >= MAX_PEERS && !a.endpoints.contains_key(&i) {
                 continue;
             }
-            let mut addresses = info
-                .get_addresses()
-                .iter()
-                .filter(|ip| same_link(ip.to_ip_addr()))
-                .filter_map(|ip| match ip {
-                    ScopedIp::V4(v4) => {
-                        Some(SocketAddr::new(IpAddr::V4(*v4.addr()), info.get_port()))
-                    }
-                    ScopedIp::V6(v6) => Some(SocketAddr::V6(SocketAddrV6::new(
-                        *v6.addr(),
-                        info.get_port(),
-                        0,
-                        v6.scope_id().index,
-                    ))),
-                    _ => None,
-                })
-                .collect::<Vec<_>>();
-            if addresses.is_empty() || info.get_port() == 0 {
+            let addresses = interface_policy::select_endpoint_addresses(
+                info.get_addresses(),
+                info.get_port(),
+                MAX_ENDPOINT_ADDRESSES,
+            );
+            if addresses.is_empty() {
                 continue;
             }
-            // A remote advertisement may include its own loopback address.
-            // Only use loopback when it is the sole path, as in a local test.
-            if addresses.iter().any(|address| !address.ip().is_loopback()) {
-                addresses.retain(|address| !address.ip().is_loopback());
-            }
-            addresses.sort_by_key(|address| !address.is_ipv4());
-            addresses.truncate(MAX_ENDPOINT_ADDRESSES);
             a.endpoints.insert(
                 i.clone(),
                 PairingEndpoint {
@@ -1781,40 +1761,8 @@ fn bind_listener() -> std::io::Result<TcpListener> {
     socket.listen(128)?;
     Ok(socket.into())
 }
-fn usable_interface_address(address: IpAddr) -> bool {
-    match address {
-        IpAddr::V4(address) => !address.is_unspecified() && !address.is_multicast(),
-        IpAddr::V6(address) => !address.is_unspecified() && !address.is_multicast(),
-    }
-}
 fn same_link(remote: IpAddr) -> bool {
-    let remote = match remote {
-        IpAddr::V6(address) if address.to_ipv4_mapped().is_some() => {
-            IpAddr::V4(address.to_ipv4_mapped().unwrap())
-        }
-        address => address,
-    };
-    if remote.is_loopback() {
-        return true;
-    }
-    if !usable_interface_address(remote) {
-        return false;
-    }
-    if_addrs::get_if_addrs().is_ok_and(|interfaces| {
-        interfaces
-            .into_iter()
-            .any(|interface| match (interface.addr, remote) {
-                (if_addrs::IfAddr::V4(local), IpAddr::V4(remote)) => {
-                    u32::from(local.ip) & u32::from(local.netmask)
-                        == u32::from(remote) & u32::from(local.netmask)
-                }
-                (if_addrs::IfAddr::V6(local), IpAddr::V6(remote)) => {
-                    u128::from(local.ip) & u128::from(local.netmask)
-                        == u128::from(remote) & u128::from(local.netmask)
-                }
-                _ => false,
-            })
-    })
+    interface_policy::same_link_for_platform(remote)
 }
 fn proof_account(r: &str) -> String {
     format!("peer-{:x}", Sha256::digest(r.as_bytes()))
@@ -3285,5 +3233,42 @@ mod tests {
         assert_eq!(store.load_index().unwrap().peers, vec![peer]);
         assert_owner_only(&store.path);
         let _ = std::fs::remove_file(&store.path);
+    }
+
+    #[test]
+    fn revoke_resets_identity_changed_nearby_peer_for_repairing() {
+        let dir = std::env::temp_dir().join(format!("vaultmesh-revoke-reset-{}", random_token()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let peers_path = dir.join("peers.json");
+        let creds = Arc::new(MemoryCredentials::default());
+        let trusted_ref = format!("lan-peer-{}", "a".repeat(32));
+        let instance = "b".repeat(32);
+        let ephemeral_ref = format!("lan-peer-{instance}");
+        let mut service = LanPairingService::new_with_credentials(peers_path, creds);
+        service
+            .trust
+            .approve(LanTrustedPeer {
+                pairing_ref: trusted_ref.clone(),
+                certificate_fingerprint: "c".repeat(64),
+                label: "Desktop".into(),
+                protocol_major: PROTOCOL,
+            })
+            .unwrap();
+        service.nearby.insert(
+            instance.clone(),
+            LanNearbyDevice {
+                pairing_ref: ephemeral_ref.clone(),
+                status: "identity-changed",
+            },
+        );
+        service.auto_attempted.insert(ephemeral_ref.clone());
+
+        service.revoke(&trusted_ref).unwrap();
+
+        let reset = service.nearby.get(&instance).unwrap();
+        assert_eq!(reset.pairing_ref, ephemeral_ref);
+        assert_eq!(reset.status, "unverified");
+        assert!(!service.auto_attempted.contains(&ephemeral_ref));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

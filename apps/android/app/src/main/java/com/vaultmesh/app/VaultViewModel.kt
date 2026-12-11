@@ -880,12 +880,27 @@ class VaultViewModel(application: Application) : AndroidViewModel(application) {
         mutableState.update { it.copy(generator = null) }
     }
 
-    fun lock() {
+    fun clearSensitiveTransientUi() {
+        revealRequestId += 1
+        recoveryImportGeneration += 1
+        mutableState.update {
+            it.copy(
+                passwordRotation = null,
+                protectedCopy = null,
+                protectedReveal = null,
+                totp = null,
+                generator = null,
+                recovery = null,
+            )
+        }
+    }
+
+    fun lock(clearBackupImport: Boolean = true) {
         AutofillRequests.clear()
         markLocked()
         synchronized(nativeCallGate) {
             VaultNativeBridge.lock()
-            backupDocuments.clearImport()
+            if (clearBackupImport) backupDocuments.clearImport()
         }
     }
 

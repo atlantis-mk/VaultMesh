@@ -31,7 +31,7 @@ Debug application ID 必须使用 `.debug` 后缀，与产品 application ID 的
 
 PIN 提交或生物识别系统验证成功后，Compose 在打开保险库期间显示“正在打开保险库…”及进度动画；创建或任一解锁方式验证成功后，在固定 JNI 读取各类型脱敏摘要期间改为“正在加载保险库条目…”。摘要完成前不展示空列表或列表操作；失败或进入后台时清除加载状态。生物识别系统弹窗前不显示自定义页面，主密码验证阶段仍只显示按钮内的提交进度。
 
-系统权限弹窗导致 `onPause` 时仍清除解锁会话、输入及临时状态。权限允许、拒绝或隐藏后，即使只有 `onResume` 而没有 `onStart`，也必须重新读取 PIN 可用状态并恢复锁定页；读取失败降级为主密码输入。同一次可见前台停留已尝试过自动生物识别时，暂停恢复必须显示 PIN 或主密码，不得再次自动弹窗或停留在空白等待态；真正停止后重新进入才开始下一次自动尝试。迟到的生物识别回调不得清理新会话的认证状态。
+前台临时 `onPause`（如系统权限弹窗、通知栏或输入法浮层）不再锁定已解锁 Vault，但必须立即关闭/清除受保护明文弹窗、恢复码明文、生成器结果、轮换密码/复制/TOTP 弹窗与 PIN 注册草稿；处于锁定页的权限弹窗暂停恢复后，即使只有 `onResume` 而没有 `onStart`，也必须重新读取 PIN 可用状态并恢复锁定页，不得持续显示空白或复活旧解锁会话。同一次可见前台停留已尝试过自动生物识别时，暂停恢复必须显示 PIN 或主密码，不得再次自动弹窗或停留在空白等待态；真正停止并锁定时重新进入才开始下一次自动尝试。迟到的生物识别回调不得清理新会话的认证状态。
 
 ## 生物识别快捷解锁
 
@@ -116,13 +116,13 @@ create、unlock、list 与所有 Item mutation 必须在 Compose 主线程之外
 
 ## Lifecycle 与平台策略
 
-主 Activity 在 `super.onCreate` 后、绘制敏感内容前设置 `FLAG_SECURE`。应用进入 `ON_PAUSE` 时同步失效前台回调并调用 lock；`ON_STOP` 再执行幂等锁定，覆盖快速离开后立即返回或异常生命周期顺序。UI 重新进入前台后重新读取 status，不通过 saved state 恢复数据。进程冷启动必须从 locked/missing 开始。
+主 Activity 在 `super.onCreate` 后、绘制敏感内容前设置 `FLAG_SECURE`。软件自动锁定由进程唯一 `VaultApplication` 持有的 `VaultLockController` 统一拥有（不申请 `WakeLock`、不改变系统锁屏）：`onPause` 只清除高敏瞬态界面与草稿而不锁定 Vault；`onStop`（非配置变更）按用户设置的超时（`立即 (0)` 时同步立即锁定，其余 `1/2（默认）/5/10 分钟` 记录 `SystemClock.elapsedRealtime()` 单调时间戳并在应用级协程尽力清理）执行后台锁定；`Application` 级动态 `ACTION_SCREEN_OFF` 广播监听系统息屏强制锁定；分屏/小窗模式在无应用内弹窗且失焦时按超时锁定；`MainActivity.onStart` 在 `super.onStart` 之前同步核验单调时钟超时与 `KeyguardManager.isDeviceLocked`，超时或锁屏则同步清除 UI/多播锁与 Rust session，绝不在渲染首帧泄露旧解锁态。`MainActivity.onDestroy`（非配置变更）、`DeviceAssistService.onTaskRemoved`、`LanSyncService.onTaskRemoved` 及冷启动 `onCreate(null)` 均同步锁定旧 session。`AutofillAuthActivity` 继续在 `onPause` 立即取消与锁定。UI 重新进入前台后重新读取 status，不通过 saved state 恢复数据。进程冷启动必须从 locked/missing 开始。
 
 Manifest 必须设置 `allowBackup=false`、`fullBackupContent=false`、`dataExtractionRules` 拒绝 cloud/device-transfer、`usesCleartextTraffic=false`；除生物识别所需权限外，仅前台 LAN 配对可声明 `INTERNET`、网络状态、Wi-Fi 多播和 Android 17 `ACCESS_LOCAL_NETWORK`，不得声明外部存储权限；`INTERNET` 在 LAN 之外只额外用于 REQ-ANDROID-027 的前台新版本检查，不得申请 `REQUEST_INSTALL_PACKAGES`。系统 Autofill 服务及按请求包名验证签名的可见性由 REQ-ANDROID-023/024 授权；后台 LAN 服务由 REQ-ANDROID-022 授权。
 
 ## Android 与桌面局域网配对
 
-Android 附近设备页面复用独立 Rust LAN protocol 2.0 实现，与 desktop 直接互相发现、输入当前对方六码并经 TLS 内 PAKE 完成双向信任。Kotlin 只负责 Android Keystore 封存凭据包装密钥、本地网络运行时权限、Wi-Fi 多播锁、Activity 生命周期和安全状态 UI；固定 JNI 只返回本机短期六码、opaque peer ref、状态和本机标签。设备私钥、证书、公钥、指纹、地址、nonce、PAKE 帧和 Vault Key 不得进入 Compose。底部“设备”页必须直接读取并展示已配对列表与空态，不得放入入口弹窗或以开启发现为读取前提；每行更多按钮直接打开该设备的设置弹窗，集中展示同步与互通配置和重命名/撤销入口；读取失败必须支持重新加载。发现和配对操作位于列表下方；配对网络只能在用户显式开启的十分钟窗口运行，暂停、锁定、离页、权限或 Wi-Fi 失效必须停止并清理。Android 17 target 37 在开始前请求 `ACCESS_LOCAL_NETWORK`，系统权限页导致暂停时保持锁定，用户重新解锁后再次显式开启。新配对与撤销经 core 原子修改当前 Vault 的同步授权，独立同步服务按 REQ-ANDROID-022 运行。
+Android 附近设备页面复用独立 Rust LAN protocol 2.0 实现，与 desktop 直接互相发现、输入当前对方六码并经 TLS 内 PAKE 完成双向信任。Kotlin 只负责 Android Keystore 封存凭据包装密钥、本地网络运行时权限、Wi-Fi 多播锁、Activity 生命周期和安全状态 UI；固定 JNI 只返回本机短期六码、opaque peer ref、状态和本机标签。设备私钥、证书、公钥、指纹、地址、nonce、PAKE 帧和 Vault Key 不得进入 Compose。底部“设备”页必须直接读取并展示已配对列表与空态，不得放入入口弹窗或以开启发现为读取前提；每行更多按钮直接打开该设备的设置弹窗，集中展示同步与互通配置和重命名/撤销入口；读取失败必须支持重新加载。发现和配对操作位于列表下方；配对网络只能在用户显式开启的十分钟窗口运行，真正切入后台（`onStop`）、系统锁屏、Vault 锁定、离页、权限或 Wi-Fi 失效或进程终止必须停止并清理；仅由系统权限弹窗/通知栏触发的临时 `onPause` 不中断当前已开启的发现窗口，保持 `ACCESS_LOCAL_NETWORK` 弹窗期间配对码连续可用，切到后台并在宽限期内回到已解锁设备页后仍可直接一键重启发现。Android 17 target 37 在开始前请求 `ACCESS_LOCAL_NETWORK`；检测到 VPN 接管默认路由或可能拦截局域网通信时，以公开系统网络 API 在设备页展示非阻塞诊断提示。新配对与撤销经 core 原子修改当前 Vault 的同步授权，独立同步服务按 REQ-ANDROID-022 运行。
 
 设备 UI 必须以列表展示已配对与附近设备，已配对行的更多菜单打开重命名或撤销确认；配对码输入使用单一 Material 3 弹窗，显示同步授权说明。配对中必须显示进度并禁止重复提交；用户停止配对时调用现有停止发现操作。异步状态中的已保存信任是成功反馈的依据，不得以 `lanBegin` 返回已接受提前显示成功。错误码、认证、连接、身份变化和存储失败必须以已有安全状态映射为文案；次数耗尽禁止继续提交。发现到期或设备消失清空配对输入，重命名/撤销失败保留确认上下文；离页、锁定、后台化仍清空全部临时状态。列表读取中、空列表、读取失败和发现网络错误必须分别呈现，发现网络错误不隐藏可用的已配对列表。
 
@@ -136,7 +136,7 @@ Host Rust 测试覆盖 create、拒绝覆盖、unlock、wrong password、lock、
 
 ## Android LAN 同步
 
-Android 同步遵循 `specs/lan-vault-sync.md`，Kotlin connectedDevice 服务拥有网络权限、多播资源和通用通知，Rust 平台适配器复用共享 transport/cache 与 core。服务只由可见 Activity 启动，扫描与服务使用独立生命周期；Activity 暂停仍锁定 Vault。任务移除/用户停止不自动重启；系统暂停期间不保证实时送达，网络恢复后补齐。现有配对的同步授权可由用户显式开启升级，双方解锁建立方向通道。冲突摘要不得含标题或正文。
+Android 同步遵循 `specs/lan-vault-sync.md`，Kotlin connectedDevice 服务拥有网络权限、多播资源和通用通知，Rust 平台适配器复用共享 transport/cache 与 core。服务只由可见 Activity 启动，扫描与服务使用独立生命周期；Vault 锁定按 `ADR-0059` 的软件自动锁定策略及 `ACTION_SCREEN_OFF` 立即清除解密 session（通道仅收发密文）。任务移除/用户停止不自动重启；系统暂停期间不保证实时送达，网络恢复后补齐。现有配对的同步授权可由用户显式开启升级，双方解锁建立方向通道。冲突摘要不得含标题或正文。
 
 ## 系统自动填充与识别保存
 
